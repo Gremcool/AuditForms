@@ -1,0 +1,9 @@
+# Never commit the database: it holds the audit working papers and signatures
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+__pycache__/
+*.pyc
+.venv/
+.DS_Store
