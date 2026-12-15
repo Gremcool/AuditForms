@@ -15,11 +15,12 @@ import time
 from datetime import datetime, timedelta
 from functools import wraps
 
-from flask import Flask, jsonify, request, send_from_directory, session
+from flask import Flask, jsonify, request, send_file, send_from_directory, session
 from werkzeug.middleware.proxy_fix import ProxyFix
 from werkzeug.security import check_password_hash, generate_password_hash
 
 import db
+import export
 import schema
 
 db.init()
@@ -42,6 +43,12 @@ _fails = {}  # (ip, username) -> [timestamps]
 # ---------------------------------------------------------------------------
 # helpers
 # ---------------------------------------------------------------------------
+def current_sections():
+    with db.read() as c:
+        rows = c.execute("SELECT id, no, title, note, kind, cols, active FROM custom_sections ORDER BY no").fetchall()
+    return schema.all_sections([dict(r) for r in rows])
+
+
 def err(msg, code=400, **extra):
     return jsonify({"error": msg, **extra}), code
 
@@ -62,7 +69,7 @@ def current_user():
 def public_user(u):
     return {
         "id": u["id"], "username": u["username"], "name": u["display_name"], "designation": u["designation"],
-        "role": u["role"], "slot": u["sign_slot"], "must_change": bool(u["must_change"]),
+        "role": u["role"], "slot": u["sign_slot"], "must_change": False,
     }
 
 
@@ -73,8 +80,6 @@ def login_required(fn=None, admin=False, allow_pending=False):
             u = current_user()
             if not u:
                 return err("Please sign in.", 401)
-            if u["must_change"] and not allow_pending:
-                return err("Please set a new password first.", 403, must_change=True)
             if admin and u["role"] != "admin":
                 return err("Only an administrator can do this.", 403)
             return f(u, *a, **kw)
@@ -122,8 +127,9 @@ def healthz():
 
 
 @app.get("/api/schema")
-def get_schema():
-    return jsonify({"sections": schema.SECTIONS})
+@login_required
+def get_schema(u):
+    return jsonify({"sections": current_sections()})
 
 
 # ---------------------------------------------------------------------------
@@ -251,8 +257,9 @@ def _validate_head(data):
 @login_required
 def create_paper(u):
     b = request.get_json(silent=True) or {}
+    secs = current_sections()
     try:
-        data = schema.normalize(b.get("data"))
+        data = schema.normalize(b.get("data"), secs)
     except ValueError as e:
         return err(str(e))
     msg = _validate_head(data)
@@ -312,8 +319,9 @@ def revise_paper(u, pid):
     reason = str(b.get("reason", "")).strip()
     if len(reason) < 3:
         return err("Say why you are changing this submission (it is kept in the audit trail).")
+    secs = current_sections()
     try:
-        data = schema.normalize(b.get("data"))
+        data = schema.normalize(b.get("data"), secs)
     except ValueError as e:
         return err(str(e))
     msg = _validate_head(data)
@@ -330,7 +338,7 @@ def revise_paper(u, pid):
                        latest_rev=last["rev_no"])
         if h == last["content_hash"]:
             return jsonify({"unchanged": True, "rev_no": last["rev_no"]})
-        changes = schema.diff(json.loads(last["data"]), data)
+        changes = schema.diff(json.loads(last["data"]), data, secs)
         n = last["rev_no"] + 1
         c.execute(
             "INSERT INTO revisions(paper_id, rev_no, data, content_hash, saved_by_id, saved_by, saved_at, reason) VALUES (?,?,?,?,?,?,?,?)",
@@ -339,6 +347,32 @@ def revise_paper(u, pid):
         db.audit(c, u["display_name"], pid, n, "revised",
                  {"reason": reason[:500], "hash": h, "n_changes": len(changes), "changes": changes[:400]}, ip())
     return jsonify({"id": pid, "rev_no": n})
+
+
+@app.get("/api/papers/<int:pid>/download")
+@login_required
+def download(u, pid):
+    want = request.args.get("rev", type=int)
+    with db.tx() as c:
+        p = c.execute("SELECT * FROM papers WHERE id=?", (pid,)).fetchone()
+        if not p:
+            return err("Submission not found.", 404)
+        latest = c.execute("SELECT MAX(rev_no) FROM revisions WHERE paper_id=?", (pid,)).fetchone()[0]
+        n = want or latest
+        r = c.execute("SELECT * FROM revisions WHERE paper_id=? AND rev_no=?", (pid, n)).fetchone()
+        if not r:
+            return err("Revision not found.", 404)
+        first = c.execute("SELECT saved_at, saved_by FROM revisions WHERE paper_id=? AND rev_no=1", (pid,)).fetchone()
+        sigs = [dict(s) for s in c.execute(
+            "SELECT slot, name, designation, image, signed_at, content_hash FROM signatures WHERE paper_id=? ORDER BY id", (pid,))]
+        db.audit(c, u["display_name"], pid, n, "downloaded", {"format": "docx", "hash": r["content_hash"]}, ip())
+    data = json.loads(r["data"])
+    meta = {"id": pid, "rev_no": n, "latest_rev": latest, "content_hash": r["content_hash"], "created_at": p["created_at"],
+            "created_by": p["created_by"], "saved_at": r["saved_at"], "saved_by": r["saved_by"]}
+    buf = export.build_docx(data, meta, sigs, current_sections())
+    ref = re.sub(r"[^A-Za-z0-9._-]", "_", data["s1"].get("wp_ref") or f"submission-{pid}")
+    return send_file(buf, as_attachment=True, download_name=f"{ref}_rev{n}.docx",
+                     mimetype="application/vnd.openxmlformats-officedocument.wordprocessingml.document")
 
 
 @app.get("/api/papers/<int:pid>/audit")
@@ -410,13 +444,17 @@ def sign(u, pid):
 
 
 # ---------------------------------------------------------------------------
-# administration (users)
+# administration (people)
 # ---------------------------------------------------------------------------
+def _clean_username(raw):
+    return re.sub(r"[^a-z0-9._-]", "", str(raw or "").lower())[:40]
+
+
 @app.get("/api/users")
 @login_required(admin=True)
 def users(u):
     with db.read() as c:
-        rows = c.execute("SELECT id, username, display_name, designation, role, sign_slot, active, must_change FROM users ORDER BY id").fetchall()
+        rows = c.execute("SELECT id, username, display_name, designation, role, sign_slot, active FROM users ORDER BY id").fetchall()
     return jsonify({"users": [dict(r) for r in rows], "slots": [{"k": k, "label": schema.SLOT_LABEL[k]} for k in schema.SLOTS]})
 
 
@@ -424,35 +462,57 @@ def users(u):
 @login_required(admin=True)
 def add_user(u):
     b = request.get_json(silent=True) or {}
-    username = re.sub(r"[^a-z0-9._-]", "", str(b.get("username", "")).lower())[:40]
     name = str(b.get("name", "")).strip()[:100]
+    username = _clean_username(b.get("username")) or _clean_username(name.split(" ")[0] if name else "")
     if not username or not name:
-        return err("Enter a username and a full name.")
+        return err("Enter the person's full name.")
+    password = str(b.get("password") or "").strip() or secrets.token_urlsafe(9)
+    if len(password) < 8:
+        return err("The password needs at least 8 characters.")
     slot = b.get("slot") if b.get("slot") in schema.SLOTS else None
     role = "admin" if b.get("role") == "admin" else "user"
-    temp = secrets.token_urlsafe(9)
     with db.tx() as c:
         if c.execute("SELECT 1 FROM users WHERE username=?", (username,)).fetchone():
-            return err("That username is already taken.", 409)
+            return err(f"The username '{username}' is already taken. Change it and try again.", 409)
         c.execute(
-            "INSERT INTO users(username, display_name, designation, role, sign_slot, pw_hash, must_change, created_at) VALUES (?,?,?,?,?,?,1,?)",
-            (username, name, str(b.get("designation", "")).strip()[:150], role, slot, generate_password_hash(temp), db.now_iso()),
+            "INSERT INTO users(username, display_name, designation, role, sign_slot, pw_hash, must_change, created_at) VALUES (?,?,?,?,?,?,0,?)",
+            (username, name, str(b.get("designation", "")).strip()[:150], role, slot, generate_password_hash(password), db.now_iso()),
         )
         db.audit(c, u["display_name"], None, None, "user_created", {"username": username, "role": role, "slot": slot}, ip())
-    return jsonify({"username": username, "temp_password": temp})
+    return jsonify({"username": username, "name": name, "password": password})
+
+
+@app.post("/api/users/<int:uid>/update")
+@login_required(admin=True)
+def update_user(u, uid):
+    b = request.get_json(silent=True) or {}
+    slot = b.get("slot") if b.get("slot") in schema.SLOTS else None
+    role = "admin" if b.get("role") == "admin" else "user"
+    if uid == u["id"] and role != "admin":
+        return err("You cannot remove your own administrator access.")
+    with db.tx() as c:
+        t = c.execute("SELECT username FROM users WHERE id=?", (uid,)).fetchone()
+        if not t:
+            return err("User not found.", 404)
+        c.execute("UPDATE users SET sign_slot=?, role=? WHERE id=?", (slot, role, uid))
+        db.audit(c, u["display_name"], None, None, "user_updated", {"username": t["username"], "role": role, "slot": slot}, ip())
+    return jsonify({"ok": True})
 
 
 @app.post("/api/users/<int:uid>/reset")
 @login_required(admin=True)
 def reset_user(u, uid):
-    temp = secrets.token_urlsafe(9)
+    b = request.get_json(silent=True) or {}
+    password = str(b.get("password") or "").strip() or secrets.token_urlsafe(9)
+    if len(password) < 8:
+        return err("The password needs at least 8 characters.")
     with db.tx() as c:
-        t = c.execute("SELECT username FROM users WHERE id=?", (uid,)).fetchone()
+        t = c.execute("SELECT username, display_name FROM users WHERE id=?", (uid,)).fetchone()
         if not t:
             return err("User not found.", 404)
-        c.execute("UPDATE users SET pw_hash=?, must_change=1 WHERE id=?", (generate_password_hash(temp), uid))
+        c.execute("UPDATE users SET pw_hash=?, must_change=0 WHERE id=?", (generate_password_hash(password), uid))
         db.audit(c, u["display_name"], None, None, "password_reset", {"username": t["username"]}, ip())
-    return jsonify({"temp_password": temp})
+    return jsonify({"username": t["username"], "name": t["display_name"], "password": password})
 
 
 @app.post("/api/users/<int:uid>/active")
@@ -467,6 +527,58 @@ def set_active(u, uid):
             return err("User not found.", 404)
         c.execute("UPDATE users SET active=? WHERE id=?", (on, uid))
         db.audit(c, u["display_name"], None, None, "user_active" if on else "user_deactivated", {"username": t["username"]}, ip())
+    return jsonify({"ok": True})
+
+
+# ---------------------------------------------------------------------------
+# administration (form sections)
+# ---------------------------------------------------------------------------
+@app.get("/api/form-sections")
+@login_required(admin=True)
+def list_form_sections(u):
+    with db.read() as c:
+        rows = c.execute("SELECT id, no, title, note, kind, cols, active FROM custom_sections ORDER BY no").fetchall()
+    out = []
+    for r in rows:
+        d = dict(r)
+        d["cols"] = json.loads(d["cols"])
+        out.append(d)
+    return jsonify({"sections": out, "next_no": 13 + len(out)})
+
+
+@app.post("/api/form-sections")
+@login_required(admin=True)
+def add_form_section(u):
+    b = request.get_json(silent=True) or {}
+    title = str(b.get("title", "")).strip()[:80]
+    note = str(b.get("note", "")).strip()[:500]
+    kind = "table" if b.get("kind") == "table" else "questions"
+    cols = [str(x).strip()[:60] for x in (b.get("columns") or []) if str(x).strip()][:8]
+    if len(title) < 2:
+        return err("Give the section a title.")
+    if not cols:
+        return err("Add at least one column or question.")
+    with db.tx() as c:
+        n = c.execute("SELECT COUNT(*) FROM custom_sections").fetchone()[0]
+        sid, no = f"x{n + 1}", 13 + n
+        c.execute(
+            "INSERT INTO custom_sections(id, no, title, note, kind, cols, active, created_by, created_at) VALUES (?,?,?,?,?,?,1,?,?)",
+            (sid, no, title, note, kind, json.dumps(cols), u["display_name"], db.now_iso()),
+        )
+        db.audit(c, u["display_name"], None, None, "section_added", {"id": sid, "no": no, "title": title, "kind": kind, "columns": cols}, ip())
+    return jsonify({"id": sid, "no": no})
+
+
+@app.post("/api/form-sections/<sid>/active")
+@login_required(admin=True)
+def set_form_section_active(u, sid):
+    on = 1 if (request.get_json(silent=True) or {}).get("active") else 0
+    with db.tx() as c:
+        t = c.execute("SELECT title FROM custom_sections WHERE id=?", (sid,)).fetchone()
+        if not t:
+            return err("Section not found.", 404)
+        c.execute("UPDATE custom_sections SET active=? WHERE id=?", (on, sid))
+        db.audit(c, u["display_name"], None, None, "section_restored" if on else "section_archived", {"id": sid, "title": t["title"]}, ip())
     return jsonify({"ok": True})
 
 

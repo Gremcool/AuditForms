@@ -206,12 +206,45 @@ SECTIONS = [
     },
 ]
 
+EXTRA_SECTION = {
+    "id": "xp", "no": "", "title": "ADDITIONAL PAGES", "short": "Additional pages", "type": "extra",
+    "note": "Need more room? Add as many extra pages as this audit needs. Each page has a title, notes and, if you want one, a table.",
+}
+
+
+def all_sections(custom_rows=()):
+    """Built-in 12 sections, then sections added by an administrator, then the free 'Additional pages' step."""
+    import json
+    out = list(SECTIONS)
+    for r in custom_rows:
+        cols = json.loads(r["cols"]) if isinstance(r["cols"], str) else list(r["cols"])
+        no = str(r["no"])
+        base = {"id": r["id"], "no": no, "title": r["title"].upper(), "short": r["title"], "note": r["note"] or "",
+                "archived": not r["active"], "custom": True}
+        if r["kind"] == "table":
+            base.update({
+                "type": "table", "prefix": f"{no}-", "seed": 2,
+                "cols": [{"k": "ref", "label": "Ref.", "w": 8, "ph": f"{no}-01"}] +
+                        [{"k": f"c{i + 1}", "label": name, "ph": "", "area": True} for i, name in enumerate(cols)],
+            })
+        else:
+            base.update({
+                "type": "sheet", "head": ["Item", "Response"],
+                "fields": [{"k": f"f{i + 1}", "label": name, "ph": ""} for i, name in enumerate(cols)],
+            })
+        out.append(base)
+    out.append(dict(EXTRA_SECTION))
+    return out
+
+
 SECTION_BY_ID = {s["id"]: s for s in SECTIONS}
 SLOTS = [s["k"] for s in SECTIONS[10]["slots"]]
 SLOT_LABEL = {s["k"]: s["label"] for s in SECTIONS[10]["slots"]}
 
 MAX_TEXT = 20000
 MAX_ROWS = 300
+MAX_PAGES = 50
+MAX_COLS = 10
 
 
 def _s(v, limit=MAX_TEXT):
@@ -221,13 +254,14 @@ def _s(v, limit=MAX_TEXT):
 # ---------------------------------------------------------------------------
 # Normalise whatever the browser sends into exactly the shape the schema expects
 # ---------------------------------------------------------------------------
-def normalize(data):
+def normalize(data, sections=None):
+    sections = sections or all_sections()
     if not isinstance(data, dict):
         raise ValueError("Form data must be an object.")
     out = {}
     meta = data.get("_meta") if isinstance(data.get("_meta"), dict) else {}
     out["_meta"] = {"form_date": _s(meta.get("form_date"), 10)}
-    for sec in SECTIONS:
+    for sec in sections:
         sid, t = sec["id"], sec["type"]
         src = data.get(sid)
         if t in ("grid", "sheet"):
@@ -288,6 +322,37 @@ def normalize(data):
                 ans = _s(v.get("answer"), 10)
                 d[it["k"]] = {"answer": ans if ans in sec["options"] else "", "note": _s(v.get("note"))}
             out[sid] = d
+        elif t == "extra":
+            pages = src if isinstance(src, list) else []
+            clean, seen = [], set()
+            for pg in pages[:MAX_PAGES]:
+                if not isinstance(pg, dict):
+                    continue
+                pid = _s(pg.get("_id"), 40)
+                if not pid or pid in seen:
+                    raise ValueError("Every page needs a unique id.")
+                seen.add(pid)
+                cols, cids = [], set()
+                for c in (pg.get("cols") if isinstance(pg.get("cols"), list) else [])[:MAX_COLS]:
+                    if not isinstance(c, dict):
+                        continue
+                    cid = _s(c.get("_id"), 40)
+                    if not cid or cid in cids:
+                        raise ValueError("Every column needs a unique id.")
+                    cids.add(cid)
+                    cols.append({"_id": cid, "name": _s(c.get("name"), 80)})
+                rows, rids = [], set()
+                for r in (pg.get("rows") if isinstance(pg.get("rows"), list) else [])[:MAX_ROWS]:
+                    if not isinstance(r, dict):
+                        continue
+                    rid = _s(r.get("_id"), 40)
+                    if not rid or rid in rids:
+                        raise ValueError("Every row needs a unique id.")
+                    rids.add(rid)
+                    cells = r.get("cells") if isinstance(r.get("cells"), dict) else {}
+                    rows.append({"_id": rid, "cells": {cid: _s(cells.get(cid)) for cid in cids}})
+                clean.append({"_id": pid, "title": _s(pg.get("title"), 200), "text": _s(pg.get("text")), "cols": cols, "rows": rows})
+            out[sid] = clean
     return out
 
 
@@ -312,22 +377,59 @@ def _row_name(sec, row, idx):
     return (row.get("title") or "").strip()[:60] or f"Finding {idx + 1}"
 
 
-def diff(old, new):
+def diff(old, new, sections=None):
     """List of {section, label, kind, old, new} describing every change between two normalised data dicts."""
+    sections = sections or all_sections()
     out = []
     old, new = old or {}, new or {}
 
     def add(sec, label, kind, a="", b=""):
-        out.append({"section": f"{sec['no']}. {sec['short']}", "label": label, "kind": kind, "old": _clip(a), "new": _clip(b)})
+        out.append({"section": (f"{sec['no']}. " if sec["no"] else "") + sec["short"], "label": label, "kind": kind, "old": _clip(a), "new": _clip(b)})
 
     a, b = (old.get("_meta") or {}).get("form_date", ""), (new.get("_meta") or {}).get("form_date", "")
     if a != b:
         out.append({"section": "Form", "label": "Form date", "kind": "changed", "old": a, "new": b})
 
-    for sec in SECTIONS:
+    for sec in sections:
         sid, t = sec["id"], sec["type"]
         o, n = old.get(sid), new.get(sid)
-        if t in ("table", "findings"):
+        if t == "extra":
+            o, n = o or [], n or []
+            om = {p["_id"]: p for p in o}
+            nm = {p["_id"]: p for p in n}
+            lab = lambda p, i: (p.get("title") or "").strip()[:50] or f"Page {i + 1}"
+            for i, p in enumerate(n):
+                if p["_id"] not in om:
+                    add(sec, f"{lab(p, i)} added", "added", "", p.get("title", ""))
+                    continue
+                q = om[p["_id"]]
+                if q.get("title", "") != p.get("title", ""):
+                    add(sec, f"{lab(p, i)} > Title", "changed", q.get("title", ""), p.get("title", ""))
+                if q.get("text", "") != p.get("text", ""):
+                    add(sec, f"{lab(p, i)} > Notes", "changed", q.get("text", ""), p.get("text", ""))
+                oc, nc = [c["name"] for c in q.get("cols", [])], [c["name"] for c in p.get("cols", [])]
+                if oc != nc:
+                    add(sec, f"{lab(p, i)} > Table columns", "changed", " | ".join(oc), " | ".join(nc))
+                cn = {c["_id"]: c["name"] for c in p.get("cols", [])}
+                orow = {r["_id"]: r for r in q.get("rows", [])}
+                nrow = {r["_id"]: r for r in p.get("rows", [])}
+                flat = lambda r, cols: " | ".join((r["cells"].get(c["_id"], "") or "") for c in cols)
+                for ri, r in enumerate(p.get("rows", [])):
+                    if r["_id"] not in orow:
+                        add(sec, f"{lab(p, i)} > row {ri + 1} added", "added", "", flat(r, p.get("cols", [])))
+                    else:
+                        for c in p.get("cols", []):
+                            a_ = (orow[r["_id"]]["cells"].get(c["_id"], "") or "")
+                            b_ = (r["cells"].get(c["_id"], "") or "")
+                            if a_ != b_:
+                                add(sec, f"{lab(p, i)} > row {ri + 1} > {cn.get(c['_id'], '')}", "changed", a_, b_)
+                for ri, r in enumerate(q.get("rows", [])):
+                    if r["_id"] not in nrow:
+                        add(sec, f"{lab(p, i)} > row {ri + 1} removed", "removed", flat(r, q.get("cols", [])), "")
+            for i, p in enumerate(o):
+                if p["_id"] not in nm:
+                    add(sec, f"{lab(p, i)} removed", "removed", p.get("title", ""), "")
+        elif t in ("table", "findings"):
             o, n = o or [], n or []
             cols = sec["cols"] if t == "table" else sec["fields"]
             om = {r["_id"]: (i, r) for i, r in enumerate(o)}

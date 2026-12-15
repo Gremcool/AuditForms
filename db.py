@@ -131,6 +131,17 @@ CREATE TABLE IF NOT EXISTS audit_log (
     hash TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT);
+CREATE TABLE IF NOT EXISTS custom_sections (
+    id TEXT PRIMARY KEY,
+    no INTEGER NOT NULL,
+    title TEXT NOT NULL,
+    note TEXT DEFAULT '',
+    kind TEXT NOT NULL,
+    cols TEXT NOT NULL,
+    active INTEGER NOT NULL DEFAULT 1,
+    created_by TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
 CREATE INDEX IF NOT EXISTS idx_rev_paper ON revisions(paper_id, rev_no);
 CREATE INDEX IF NOT EXISTS idx_sig_paper ON signatures(paper_id);
 CREATE INDEX IF NOT EXISTS idx_audit_paper ON audit_log(paper_id);
@@ -160,6 +171,8 @@ def init():
     finally:
         c.close()
     _seed_users()
+    with tx() as c:  # passwords are no longer forced to change (older databases may still carry the flag)
+        c.execute("UPDATE users SET must_change=0 WHERE must_change<>0")
 
 
 def _seed_users():
@@ -168,14 +181,14 @@ def _seed_users():
             return
         fixed = os.getenv("INITIAL_PASSWORD")
         print("\n" + "=" * 64)
-        print(" First start: accounts created. Each person must change the")
-        print(" password at first sign-in. Shown once, copy them now.")
+        print(" First start: accounts created. Shown once, copy them now.")
+        print(" Anyone can change their own password later from the menu.")
         print("-" * 64)
         for username, name, desig, role, slot in SEED_USERS:
             pw = fixed or secrets.token_urlsafe(9)
             c.execute(
                 "INSERT INTO users(username, display_name, designation, role, sign_slot, pw_hash, must_change, created_at) "
-                "VALUES (?,?,?,?,?,?,1,?)",
+                "VALUES (?,?,?,?,?,?,0,?)",
                 (username, name, desig, role, slot, generate_password_hash(pw), now_iso()),
             )
             print(f"  {username:<10} {pw if not fixed else '(INITIAL_PASSWORD)'}   {name}")
