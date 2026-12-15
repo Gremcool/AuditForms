@@ -48,6 +48,12 @@ Set `INITIAL_PASSWORD` to give all three the same temporary password instead.
 - **Papers:** there is no limit on how many you submit.
 - **How it works:** an animated guide opens on each person's first sign-in and from the "How it works" button.
 
+## Locked out? Reset the administrator password
+In Railway > Variables add `RESET_ADMIN_PASSWORD` with a new password (8+ characters). On the next start the
+`karangwa` account takes that password (use `RESET_ADMIN_USER` to name a different account). Papers are untouched.
+Sign in, then **delete the variable** and change the password from the menu. Administrators can reset
+everyone else from the People tab.
+
 ## People (administrator)
 Administrators see a **People** tab. Type the person's name and press **Add person**: the username is
 made from the name, a password is suggested, and the login details appear ready to copy and send.

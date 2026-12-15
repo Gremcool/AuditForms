@@ -593,7 +593,7 @@ function loginScreen() {
       h('label', { for: 'lu', class: 'lbl' }, 'Username'), u,
       h('label', { for: 'lp', class: 'lbl' }, 'Password'), p, err,
       h('button', { class: 'btn primary wide', onclick: go }, 'Sign in'),
-      h('p', { class: 'fine' }, 'Confidential. Every change you make is recorded against your name.')));
+      h('p', { class: 'fine' }, 'Forgot your password? Ask the administrator to reset it (People tab). Confidential: every change you make is recorded against your name.')));
 }
 
 function forcedPasswordScreen() {

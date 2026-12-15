@@ -173,6 +173,30 @@ def init():
     _seed_users()
     with tx() as c:  # passwords are no longer forced to change (older databases may still carry the flag)
         c.execute("UPDATE users SET must_change=0 WHERE must_change<>0")
+    _recovery_reset()
+
+
+def _recovery_reset():
+    """
+    Lock-out recovery. If the environment variable RESET_ADMIN_PASSWORD is set, that account's password is set to it
+    on start-up (default account: karangwa; choose another with RESET_ADMIN_USER). Papers and everything else are untouched.
+    Remove the variable afterwards: while it is set, every restart sets the password again.
+    """
+    pw = os.getenv("RESET_ADMIN_PASSWORD")
+    if not pw:
+        return
+    user = (os.getenv("RESET_ADMIN_USER") or "karangwa").strip().lower()
+    if len(pw) < 8:
+        print("\n RESET_ADMIN_PASSWORD ignored: it needs at least 8 characters.\n", flush=True)
+        return
+    with tx() as c:
+        r = c.execute("SELECT id, display_name FROM users WHERE username=?", (user,)).fetchone()
+        if not r:
+            print(f"\n RESET_ADMIN_PASSWORD ignored: there is no account called '{user}'.\n", flush=True)
+            return
+        c.execute("UPDATE users SET pw_hash=?, active=1, must_change=0 WHERE id=?", (generate_password_hash(pw), r["id"]))
+        audit(c, "system (recovery setting)", None, None, "password_reset", {"username": user})
+    print(f"\n Recovery: the password for '{user}' was set from RESET_ADMIN_PASSWORD. Remove that variable now.\n", flush=True)
 
 
 def _seed_users():
