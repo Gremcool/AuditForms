@@ -51,7 +51,6 @@ def _shade(cell, hex_fill):
 def _run(p, text, size=8.5, bold=False, italic=False, color=None):
     r = p.add_run(text)
     r.font.name = FONT
-    r._element.rPr.rFonts.set(qn("w:eastAsia"), FONT)
     r.font.size = Pt(size)
     r.bold = bold
     r.italic = italic
@@ -106,9 +105,11 @@ def _table(doc, headers, rows, widths=None, label_first=False):
                 if is_label:
                     _shade(cells[i], "EEF3F8")
     if widths:
+        wcm = [Cm(w) for w in widths]
         for row in t.rows:
-            for i, w in enumerate(widths):
-                row.cells[i].width = Cm(w)
+            cells = row.cells  # read once per row; asking for it repeatedly is what made large tables slow
+            for i, w in enumerate(wcm):
+                cells[i].width = w
     return t
 
 
@@ -137,12 +138,14 @@ def _has_data(s, d):
     return any_val(d)
 
 
-def build_docx(data, meta, sigs, sections=None):
+def build_docx(data, meta, sigs, sections=None, tmeta=None):
     """
     data  : normalised form data of the revision
     meta  : dict(id, rev_no, latest_rev, content_hash, created_at, created_by, saved_at, saved_by)
     sigs  : list of signature rows (dict with slot, name, designation, image data-url, signed_at, content_hash)
     """
+    tmeta = tmeta or schema.template_meta("compliance")
+    sections = sections or schema.all_sections("compliance")
     doc = Document()
     sec = doc.sections[0]
     sec.orientation = WD_ORIENT.PORTRAIT
@@ -155,23 +158,25 @@ def build_docx(data, meta, sigs, sections=None):
 
     hp = sec.header.paragraphs[0]
     hp.alignment = WD_ALIGN_PARAGRAPH.RIGHT
-    _run(hp, "RMS LTD  |  AUDIT, RISK & COMPLIANCE", 8, True, color="5A5A5A")
+    _run(hp, tmeta["orgline"], 8, True, color="5A5A5A")
+    if tmeta.get("confline"):
+        hp2 = sec.header.add_paragraph()
+        hp2.alignment = WD_ALIGN_PARAGRAPH.RIGHT
+        _run(hp2, tmeta["confline"], 7.5, color="888888")
     fp = sec.footer.paragraphs[0]
     fp.alignment = WD_ALIGN_PARAGRAPH.CENTER
-    _run(fp, "CONFIDENTIAL - CONTROLLED AUDIT DOCUMENT", 8, color="888888")
+    _run(fp, tmeta["footer"], 8, color="888888")
 
     p = doc.add_paragraph()
     p.alignment = WD_ALIGN_PARAGRAPH.CENTER
     p.paragraph_format.space_after = Pt(6)
-    _run(p, "STANDARD COMPLIANCE AUDIT WORKING PAPER", 18, True, color=NAVY)
+    _run(p, tmeta["title"], 18, True, color=NAVY)
+    if tmeta.get("subtitle"):
+        p = doc.add_paragraph()
+        p.alignment = WD_ALIGN_PARAGRAPH.CENTER
+        _run(p, tmeta["subtitle"], 10, True)
     p = doc.add_paragraph()
-    p.alignment = WD_ALIGN_PARAGRAPH.CENTER
-    _run(p, "DARC - STANDARD TEMPLATE / AUDIT TOOL", 10, True)
-    p = doc.add_paragraph()
-    _run(p, "Purpose: provide a consistent record of compliance audit planning, criteria, testing, evidence, exceptions, "
-            "conclusions and review. Complete all relevant fields. Mark non-applicable fields N/A. The auditor must verify the "
-            "applicable legal, regulatory, contractual and internal criteria and their effective versions before testing.",
-         8.5, italic=True, color="555555")
+    _run(p, tmeta["purpose"], 8.5, italic=True, color="555555")
 
     p = doc.add_paragraph()
     p.paragraph_format.space_before = Pt(6)
@@ -185,13 +190,23 @@ def build_docx(data, meta, sigs, sections=None):
     for s in sigs:
         sig_by_slot.setdefault(s["slot"], []).append(s)
 
-    for s in (sections or schema.all_sections()):
+    for s in sections:
         sid, t = s["id"], s["type"]
         d = data.get(sid)
+        if d is None:  # paper saved before this section existed: treat it as blank
+            d = [] if t in ("table", "findings", "extra") else {}
         if s.get("archived") and not _has_data(s, d):
             continue
         if t == "extra" and not d:
             continue
+        if not schema.section_visible(s, data):
+            continue
+        if s.get("part"):
+            pp = doc.add_paragraph()
+            pp.paragraph_format.space_before = Pt(18)
+            pp.paragraph_format.keep_with_next = True
+            _run(pp, s["part"]["title"], 13, True, color=NAVY)
+            _note(doc, s["part"]["note"])
         _heading(doc, (f"{s['no']}. " if s["no"] else "") + s["title"])
         if s.get("note"):
             _note(doc, s["note"])
@@ -205,6 +220,8 @@ def build_docx(data, meta, sigs, sections=None):
                     if not fd:
                         return ""
                     v = d.get(fd["k"], "")
+                    if isinstance(v, list):
+                        return ", ".join(v)
                     if isinstance(v, dict):
                         a, b = _fmt_date(v.get("from", "")), _fmt_date(v.get("to", ""))
                         return f"{a} to {b}" if (a and b) else (a or b)
@@ -219,9 +236,12 @@ def build_docx(data, meta, sigs, sections=None):
             for r in d:
                 rows.append([_fmt_date(r.get(c["k"], "")) if c.get("type") == "date" else r.get(c["k"], "") for c in cols])
             n = len(cols)
-            ref_w = 1.5
-            rest = (18.0 - ref_w) / (n - 1)
-            _table(doc, [c["label"] for c in cols], rows, [ref_w] + [rest] * (n - 1))
+            if cols[0]["k"] == "ref" and n > 1:
+                ref_w = 1.5
+                ws = [ref_w] + [(18.0 - ref_w) / (n - 1)] * (n - 1)
+            else:
+                ws = [18.0 / n] * n
+            _table(doc, [c["label"] for c in cols], rows, ws)
         elif t == "findings":
             for i, f in enumerate(d):
                 if len(d) > 1:
@@ -286,19 +306,27 @@ def build_docx(data, meta, sigs, sections=None):
         if s.get("foot"):
             _note(doc, s["foot"])
 
-    ref = (data["s1"].get("wp_ref") or "CA-AREA-NN")
-    _heading(doc, "APPENDIX: REFERENCE NAMING STANDARD")
-    for label, suf in [("Working paper", ""), ("Criteria", "-CR01"), ("Risk", "-R01"), ("Test", "-T01"),
-                       ("Evidence", "-E01"), ("Finding", "-F01"), ("Review note", "-RN01")]:
-        p = doc.add_paragraph(style="List Bullet")
-        p.paragraph_format.space_after = Pt(0)
-        _run(p, f"{label}: ", 9)
-        _run(p, ref + suf, 9, True)
-    p = doc.add_paragraph()
-    p.paragraph_format.space_before = Pt(8)
-    _run(p, "Governance note: This is a DARC working-paper template, not a substitute for the approved audit methodology, engagement "
-            "programme, applicable professional standards or legal advice. Adapt criteria and procedures to each engagement.",
-         8.5, italic=True, color="555555")
+    ap = tmeta.get("appendix")
+    if ap and ap["mode"] == "lines":
+        _heading(doc, ap["title"])
+        for line in ap["lines"]:
+            p = doc.add_paragraph(style="List Bullet")
+            p.paragraph_format.space_after = Pt(0)
+            _run(p, line, 9)
+    elif ap and ap["mode"] == "naming":
+        ref = (data["s1"].get("wp_ref") or "CA-AREA-NN")
+        _heading(doc, ap["title"])
+        for label, suf in [("Working paper", ""), ("Criteria", "-CR01"), ("Risk", "-R01"), ("Test", "-T01"),
+                           ("Evidence", "-E01"), ("Finding", "-F01"), ("Review note", "-RN01")]:
+            p = doc.add_paragraph(style="List Bullet")
+            p.paragraph_format.space_after = Pt(0)
+            _run(p, f"{label}: ", 9)
+            _run(p, ref + suf, 9, True)
+        p = doc.add_paragraph()
+        p.paragraph_format.space_before = Pt(8)
+        _run(p, "Governance note: This is a DARC working-paper template, not a substitute for the approved audit methodology, engagement "
+                "programme, applicable professional standards or legal advice. Adapt criteria and procedures to each engagement.",
+             8.5, italic=True, color="555555")
 
     buf = io.BytesIO()
     doc.save(buf)

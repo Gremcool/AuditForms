@@ -1,69 +1,82 @@
-# DARC Standard Compliance Audit Working Paper (online form)
+# RMS DARC Working Papers (one app for every paper type)
 
-An online version of the paper template: fill it on any date, submit it, review earlier
-submissions, edit with a full edit trail, and sign. Flask + SQLite, no external services.
+One link, one login, many kinds of audit working paper. Fill in, submit, review, edit with a full
+edit trail, sign, and download as Word. Flask + SQLite, no external services.
+
+## Paper types
+- **Standard Compliance Audit** (12 sections, the DARC template).
+- **Financial and Compliance Audit** (from the PDF template). Tick Financial and/or Compliance on the first
+  step and Part A and/or Part B are added as steps automatically.
+- **Your own types.** Administrators open **Paper types**, name a new type and build it in the editor: add tables, lists of
+  lines, questions with answer choices and checklists, and reword every heading, column, line and note. A column can be
+  text, a dropdown, a date or an amount. It appears on the "New working paper" screen immediately. No code change, no re-upload.
+- **Reword or reduce any form, including the built-in ones.** Paper types > Edit: change any wording, remove sections or
+  columns you do not need, move sections up or down, add new ones. Nothing changes until you press Save changes.
+  Every save is a new *version*; **papers already submitted keep the version they were filled in with**, so their wording,
+  sections, signatures and Word download never change. "Go back to the original wording" is under *Versions*.
+- **Extra pages inside any paper:** the last step, "Additional pages", lets anyone add as many pages as they like
+  (title, notes, optional table).
+
+## Using it
+- Choose a paper type, then fill it in one step at a time. The panel on the left shows progress; a step turns
+  green with a tick when complete. On a phone it becomes a row of numbered circles.
+- **Submit** saves it with the form date you chose and the exact time. The form is blank again for the next one.
+- **Submissions** lists everything (search, filter by paper type and sign-off status).
+- **Edit** needs a reason and creates a new revision; earlier revisions stay readable. **History and changes**
+  shows who changed what, with before/after text.
+- **Sign:** each account signs its own line, confirmed with the password. Any later edit marks signatures out of date.
+- **Download Word** gives a .docx laid out like the paper. **Print or save as PDF** uses the browser.
+- A **How it works** animated guide opens on first sign-in and from the top bar.
 
 ## Run locally
     python -m pip install -r requirements.txt
-    COOKIE_SECURE=0 python app.py        # http://localhost:8000
+    COOKIE_SECURE=0 python app.py        # http://localhost:8000   (PowerShell: $env:COOKIE_SECURE="0"; python app.py)
 
-On the **first start** the console prints a one-time temporary password for each account
-(emmanuel, eugenie, karangwa). Nobody is forced to change it; anyone can change their own password later from their name menu.
-Set `INITIAL_PASSWORD` to give all three the same temporary password instead.
+The first start prints a one-time starting password for emmanuel, eugenie and karangwa. Nobody is forced to change it;
+anyone can change their own from the menu under their name.
 
-## Deploy on Railway (same way as the OAG tracker)
-1. Push this folder to a GitHub repo and create a Railway project from it (the `Procfile` is included).
-2. Add a **Volume** (e.g. mounted at `/data`) and set these variables:
-   - `DATABASE_PATH=/data/darc_forms.db`   <- without a volume, data is lost on every redeploy
-   - `SECRET_KEY=<long random string>`     (optional; one is generated and stored if omitted)
-3. After the first deploy, open the service **Logs** and copy the starting passwords.
-   They are shown once. If you miss them, delete the database file on the volume and restart,
-   or set `INITIAL_PASSWORD` before the first start.
-4. Back up the single `.db` file to back up everything (papers, revisions, signatures, audit log).
+## Deploy on Railway
+1. Push this folder to GitHub and create a Railway project from it (the `Procfile` is included).
+2. Add a **Volume** mounted at `/data` and set variables:
+   - `DATABASE_PATH=/data/darc_forms.db`   (without a volume, data is lost on every redeploy)
+   - `SECRET_KEY=<long random string>` (optional)
+3. Updating is safe: an older database is upgraded automatically on start and nothing is lost.
 
-## How it behaves
-- Main screens: sign-in, the form, the list of submissions (plus People for administrators).
-- **New working paper** is filled in like a survey: one section per step with Back / Next and a progress bar
-  (12 steps). Step 1 must have WP reference, entity and engagement title before Next works.
-- **New working paper** is always blank after you submit. A link above the form opens the
-  list of previous submissions so you can look before starting a new one.
-- **Form date** is chosen by the person; the server also logs the exact submit time (Kigali time).
-- **Editing** a submission needs a reason and creates a new revision. Earlier revisions stay readable.
-  The **History and changes** section under each submission lists every create, edit (before/after text) and signature.
-- **Signing**: each account signs its own line (Prepared by / Reviewed by 1 / Reviewed by 2),
-  confirmed with the password. Any later edit marks existing signatures "out of date" until re-signed.
-- **Integrity**: saved revisions, signatures and audit entries cannot be changed or deleted
-  (database triggers), and audit entries are hash-chained. The "Check record integrity" button in the History section verifies it.
-- **Download Word** (button on every submission) gives a .docx laid out like the paper, with signatures.
-  Each download is recorded in the history. **Print or save as PDF** uses the browser print dialog.
-- A draft of an unsent new form is kept on the person's own device only (browser storage).
+| Variable | Purpose |
+|---|---|
+| `DATABASE_PATH` | Where the data file lives (use the volume). |
+| `BACKUP_HOURS` / `BACKUP_KEEP` / `BACKUP_DIR` | Automatic backup every N hours (default 6), keep the last N (default 20), folder (default `backups` next to the database). `BACKUP_HOURS=0` turns it off. |
+| `INITIAL_PASSWORD` | Give all three starting accounts the same starting password on a brand-new database. |
+| `RESET_ADMIN_PASSWORD` (+ optional `RESET_ADMIN_USER`) | Lock-out recovery. Sets that account's password on start-up (default `karangwa`). Remove the variable afterwards. |
+| `COOKIE_SECURE=0` | Only for plain-http local testing. |
 
-## More pages, whenever you need them
-- **Extra pages inside a paper:** the last step, "Additional pages", lets anyone add as many pages as they like.
-  Each page has a title, notes and an optional table (add or remove columns and rows). They can be added later by
-  editing the paper, and they are included in the Word download.
-- **New standard sections:** administrators open **Form sections**, type a title and the column headings (or
-  questions) and press **Add section**. It appears as step 13, 14, ... in every *new* paper. Archiving a section hides
-  it from new papers; papers that already contain it keep their answers and still show it.
-- **Papers:** there is no limit on how many you submit.
-- **How it works:** an animated guide opens on each person's first sign-in and from the "How it works" button.
+## Backup and restore (administrators: the **Backup** tab)
+- **Back up:** press *Download backup (zip)*. You get one zip with everything in it: every paper, revision, signature,
+  the change history, people and paper types, plus a plain-language READ ME. Keep it on another computer, a drive or your email.
+- **Restore:** *Restore from a backup*, choose that same zip (do not unzip it). The system first shows what is inside
+  (how many papers, people, when it was made, and a tamper check), then asks for your password and the word RESTORE.
+  It saves a safety copy of the current state first, so a restore can itself be undone (*Automatic backups > Restore this one*).
+  Backups made by older versions of the app restore too. After a restore everyone signs in again with the accounts as they were
+  in the backup. If you are locked out of every admin account, use `RESET_ADMIN_PASSWORD` (below) first, then restore.
+- **Automatic copies:** the system also saves a copy every 6 hours and keeps the last 20 on the same volume. Those live on the
+  same disk as the data, so still download a zip regularly, and turn on Railway's own volume backups.
+- Files that are not a backup of this system, damaged, or altered after being made are refused with a clear message.
 
-## Locked out? Reset the administrator password
-In Railway > Variables add `RESET_ADMIN_PASSWORD` with a new password (8+ characters). On the next start the
-`karangwa` account takes that password (use `RESET_ADMIN_USER` to name a different account). Papers are untouched.
-Sign in, then **delete the variable** and change the password from the menu. Administrators can reset
-everyone else from the People tab.
+## Safety and load
+- Saved revisions, signatures and the audit log cannot be altered or deleted (database triggers), and the audit log is
+  hash-chained. The Backup page's tamper check verifies every saved version and signature.
+- Double-clicking Submit or a network retry never creates a paper twice. Two people editing the same paper cannot overwrite
+  each other. If the connection drops, typed answers stay on the device.
+- Load-tested under gunicorn: 300 full-size papers (about 63 KB each) created by 24 people at once, then 40 people using
+  it at the same time for 20 seconds (2,300+ requests): no failures, no duplicates, typical response about a quarter of a second,
+  integrity check clean afterwards. Twelve people saving the same paper at the same instant: exactly one save wins and the
+  others get a clear "someone saved first" message. Word files are the heaviest operation (a few seconds when many are
+  requested together). The submissions list shows the newest 1,000 papers.
 
 ## People (administrator)
-Administrators see a **People** tab. Type the person's name and press **Add person**: the username is
-made from the name, a password is suggested, and the login details appear ready to copy and send.
-From the same page you can change someone's role or sign-off line, reset a password, or deactivate an account.
-A user can sign a line only if "Signs as" is set for them.
-
-## Changing the form
-Edit `schema.py` (sections, labels, columns, checklist lines). Older submissions keep the
-data they were saved with.
+**People** tab: type a name and press Add person (username and password are suggested, ready to copy).
+Change roles and sign-off lines, reset passwords, deactivate accounts.
 
 ## Files
-- `app.py` server and API   - `db.py` storage, append-only rules, audit chain   - `export.py` Word download
-- `schema.py` the form as data   - `static/` front end (index.html, app.js, style.css, fonts)
+`app.py` server and API · `db.py` storage, upgrades, backups · `schema.py` the paper types as data ·
+`defn.py` editing and versions of paper types · `export.py` Word download · `static/` front end (index.html, app.js, builder.js, style.css, fonts)

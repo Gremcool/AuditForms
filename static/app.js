@@ -8,6 +8,7 @@ Element.prototype.replaceChildren = function (...kids) { return _replaceChildren
 
 const TZ = 'Africa/Kigali';
 let SCHEMA = null;
+let TEMPLATES = [];
 let ME = null;
 let COUNT = null;          // number of submissions on file (for the nav tab)
 let GUARD = null;          // () => true when there are unsaved changes
@@ -40,7 +41,17 @@ const $$ = (s, r = document) => [...r.querySelectorAll(s)];
 const uid = () => (crypto.randomUUID ? crypto.randomUUID().replace(/-/g, '').slice(0, 14) : Math.random().toString(36).slice(2, 16));
 const clone = (o) => JSON.parse(JSON.stringify(o));
 const setCount = () => { const c = document.querySelector('.tabs .count'); if (c && COUNT != null) c.textContent = COUNT; };
-async function loadSchema() { SCHEMA = await api('GET', '/api/schema'); }
+async function loadSchema(tid) { SCHEMA = await api('GET', '/api/schema?template=' + encodeURIComponent(tid || 'compliance')); }
+async function loadTemplates() { TEMPLATES = (await api('GET', '/api/templates')).templates; }
+const tplName = (id) => ((TEMPLATES.find((t) => t.id === id) || {}).name) || id;
+function secVisible(s, data) {
+  const c = s.show_if; if (!c) return true;
+  let n = data; for (const k of c.path) n = n && typeof n === 'object' ? n[k] : undefined;
+  const vals = Array.isArray(n) ? n : (n ? [n] : []);
+  return c.any.some((v) => vals.includes(v));
+}
+const hasRefCol = (s) => s.cols.some((c) => c.k === 'ref');
+const refFmt = (s, n) => (s.plain ? String(n) : (s.prefix || '') + String(n).padStart(2, '0'));
 const activeSecs = () => SCHEMA.sections.filter((x) => !x.archived);
 const secLabel = (x) => (x.no ? x.no + '. ' : '') + x.short;
 function sectionHasData(sec, d) {
@@ -51,6 +62,14 @@ function sectionHasData(sec, d) {
   return false;
 }
 const secsFor = (data) => SCHEMA.sections.filter((x) => !x.archived || sectionHasData(x, data));
+const visSecs = (ctx) => ctx.all.filter((x) => secVisible(x, ctx.data));
+function fmtNum(v) {
+  const t = String(v || '').replace(/,/g, '').trim();
+  if (!/^-?\d*\.?\d*$/.test(t) || t === '' || t === '-' || t === '.') return String(v || '').trim();
+  const neg = t.startsWith('-'); const [i, d] = t.replace('-', '').split('.');
+  const g = (i || '0').replace(/^0+(?=\d)/, '').replace(/\B(?=(\d{3})+(?!\d))/g, ',');
+  return (neg ? '-' : '') + g + (d !== undefined && d !== '' ? '.' + d : '');
+}
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 const todayStr = () => new Intl.DateTimeFormat('en-CA', { timeZone: TZ }).format(new Date());
@@ -72,17 +91,22 @@ function fmtDay(iso) {
 }
 
 async function api(method, url, body) {
-  const r = await fetch(url, {
+  const run = () => fetch(url, {
     method, credentials: 'same-origin',
     headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'darc' },
     body: body ? JSON.stringify(body) : undefined,
   });
+  let r;
+  try { r = await run(); } catch (_) {
+    if (method === 'GET') { await sleep(700); try { r = await run(); } catch (_2) { /* fall through */ } }  // reading is safe to retry once
+    if (!r) { const e = new Error('Cannot reach the server. Check your connection; anything you typed is kept on this device.'); e.network = true; throw e; }
+  }
   let j = null;
   try { j = await r.json(); } catch (_) { /* empty body */ }
   if (!r.ok) {
-    const e = new Error((j && j.error) || 'Something went wrong. Try again.');
+    const e = new Error((j && j.error) || (r.status >= 500 ? 'The server is busy. Please try again in a moment.' : 'Something went wrong. Try again.'));
     e.status = r.status; e.data = j;
-    if (r.status === 401 && url !== '/api/login') { ME = null; GUARD = null; renderApp(); }
+    if (r.status === 401 && url !== '/api/login') { ME = null; GUARD = null; toast('Your session ended. Sign in again; your draft is safe on this device.', 'bad'); renderApp(); }
     throw e;
   }
   return j;
@@ -142,9 +166,9 @@ function blankData() {
   for (const s of SCHEMA.sections) {
     if (s.type === 'grid' || s.type === 'sheet') {
       d[s.id] = {};
-      s.fields.forEach((f) => { d[s.id][f.k] = f.type === 'daterange' ? { from: '', to: '' } : ''; });
+      s.fields.forEach((f) => { d[s.id][f.k] = f.type === 'daterange' ? { from: '', to: '' } : (f.type === 'checks' ? [] : ''); });
     } else if (s.type === 'table') {
-      d[s.id] = Array.from({ length: s.seed }, (_, i) => newRow(s.cols, { ref: s.prefix + pad(i + 1) }));
+      d[s.id] = Array.from({ length: s.seed }, (_, i) => newRow(s.cols, hasRefCol(s) ? { ref: refFmt(s, i + 1) } : {}));
     } else if (s.type === 'findings') {
       d[s.id] = [newRow(s.fields)];
     } else if (s.type === 'extra') {
@@ -154,17 +178,19 @@ function blankData() {
       s.items.forEach((i) => { d[s.id][i.k] = { answer: '', text: '' }; });
     } else if (s.type === 'signoff') {
       d[s.id] = { review_status: '' };
-      s.slots.forEach((sl) => { d[s.id][sl.k] = { name: sl.name, designation: sl.designation }; });
+      s.slots.forEach((sl) => { const df = (SCHEMA.slot_defaults || {})[sl.k]; d[s.id][sl.k] = { name: df ? df.name : sl.name, designation: df ? df.designation : sl.designation }; });
     } else if (s.type === 'checklist') {
       d[s.id] = {};
       s.items.forEach((i) => { d[s.id][i.k] = { answer: '', note: '' }; });
     }
   }
-  const s11 = SCHEMA.sections.find((s) => s.id === 's11');
+  const so = SCHEMA.sections.find((x) => x.type === 'signoff');
   const me = ME || {};
-  d.s1.prepared_by = [me.name, me.designation, fmtDate(d._meta.form_date)].filter(Boolean).join(' / ');
-  d.s1.reviewed_1 = [s11.slots[1].name, s11.slots[1].designation].filter(Boolean).join(' / ');
-  d.s1.reviewed_2 = [s11.slots[2].name, s11.slots[2].designation].filter(Boolean).join(' / ');
+  const g1 = d.s1 || {};
+  const nm = (k) => { const v = so && d[so.id][k]; return v ? [v.name, v.designation].filter(Boolean).join(' / ') : ''; };
+  if ('prepared_by' in g1) g1.prepared_by = [me.name, me.designation, fmtDate(d._meta.form_date)].filter(Boolean).join(' / ');
+  if ('reviewed_1' in g1) g1.reviewed_1 = nm('review1');
+  if ('reviewed_2' in g1) g1.reviewed_2 = nm('review2');
   return d;
 }
 
@@ -200,7 +226,7 @@ function sectionStats(s, d) {
   const see = (v) => { total++; if (v) filled++; };
   const x = d[s.id];
   if (s.type === 'grid' || s.type === 'sheet') {
-    s.fields.forEach((f) => see(f.type === 'daterange' ? (x[f.k].from && (f.optional_end || x[f.k].to)) : x[f.k]));
+    s.fields.forEach((f) => see(f.type === 'daterange' ? (x[f.k].from && (f.optional_end || x[f.k].to)) : (Array.isArray(x[f.k]) ? x[f.k].length : x[f.k])));
   } else if (s.type === 'table' || s.type === 'findings') {
     const cols = s.type === 'table' ? s.cols : s.fields;
     x.filter((r) => !isBlankRow(cols, r) || x.length === 1).forEach((r) => cols.forEach((c) => { if (c.k !== 'ref') see(r[c.k] || (c.with_text && r[c.k + '_text'])); }));
@@ -211,9 +237,6 @@ function sectionStats(s, d) {
     s.items.forEach((i) => see(x[i.k].answer || x[i.k].text));
   } else if (s.type === 'checklist') {
     s.items.forEach((i) => see(x[i.k].answer));
-  } else if (s.type === 'signoff') {
-    s.slots.forEach((sl) => see(x[sl.k].name));
-    see(x.review_status);
   }
   return { filled, total };
 }
@@ -232,7 +255,7 @@ function field(ctx, obj, k, o = {}) {
     return h('div', { class: 'ro-text', dataset: { tone: v } }, o.type === 'date' ? fmtDate(v) : v);
   }
   let el;
-  const sync = () => { obj[k] = el.value; if (el.dataset.tone !== undefined) el.dataset.tone = el.value; ctx.touch(); };
+  const sync = () => { obj[k] = el.value; el.classList.remove('invalid'); if (el.dataset.tone !== undefined) el.dataset.tone = el.value; ctx.touch(); };
   if (o.options) {
     el = h('select', { class: 'inp sel', disabled: ro, 'aria-label': label, dataset: o.tone || o.rating ? { tone: obj[k] || '' } : null },
       h('option', { value: '' }, ro ? '' : (o.short || 'Select')),
@@ -244,9 +267,14 @@ function field(ctx, obj, k, o = {}) {
     el.value = obj[k] || '';
     el.addEventListener('input', () => { sync(); autosize(el); });
   } else {
-    const type = o.type || 'text';
-    el = h('input', { class: 'inp', type, readOnly: ro && type !== 'date', disabled: ro && type === 'date', placeholder: o.ph || '', 'aria-label': label, autocomplete: 'off' });
+    const num = o.type === 'number';
+    const type = num ? 'text' : (o.type || 'text');
+    el = h('input', { class: 'inp' + (num ? ' num' : ''), type, inputmode: num ? 'decimal' : null, readOnly: ro && type !== 'date', disabled: ro && type === 'date', placeholder: o.ph || (num ? '0' : ''), 'aria-label': label, autocomplete: 'off' });
     el.value = obj[k] || '';
+    if (num) {
+      el.addEventListener('input', () => { const c = el.value.replace(/[^0-9.,-]/g, ''); if (c !== el.value) el.value = c; });
+      el.addEventListener('blur', () => { const f = fmtNum(el.value); if (f !== el.value) { el.value = f; obj[k] = f; ctx.touch(); } });
+    }
     if (o.list) {
       const id = 'dl-' + uid();
       el.setAttribute('list', id);
@@ -279,10 +307,24 @@ function dateRange(ctx, obj, k, f) {
 
 function sectionShell(s, ctx, body, extra) {
   return h('section', { class: 'sec', id: 'sec-' + s.id, dataset: { sec: s.id } },
+    s.part ? h('div', { class: 'part-banner' }, h('h3', null, s.part.title), h('p', null, s.part.note)) : null,
     h('h2', { class: 'sec-h' }, `${s.no ? s.no + '. ' : ''}${s.title}`),
     s.note ? h('p', { class: 'note' }, s.note) : null,
     body, extra,
     s.foot ? h('p', { class: 'note' }, s.foot) : null);
+}
+
+function checksField(ctx, d, f) {
+  if (ctx.ro) return h('div', { class: 'ro-text' }, (d[f.k] || []).join(', '));
+  const wrap = h('div', { class: 'checks', role: 'group', 'aria-label': f.label, dataset: { field: f.k } },
+    f.options.map((o) => {
+      const cb = h('input', { type: 'checkbox', checked: (d[f.k] || []).includes(o), onchange: () => {
+        d[f.k] = f.options.filter((x) => $$('input', wrap).some((i, n) => i.checked && f.options[n] === x));
+        wrap.classList.remove('invalid'); ctx.touch();
+      } });
+      return h('label', { class: 'chk' }, cb, h('span', null, o));
+    }));
+  return wrap;
 }
 
 function buildGrid(s, ctx) {
@@ -292,7 +334,7 @@ function buildGrid(s, ctx) {
     const tr = h('tr');
     [s.fields[i], s.fields[i + 1]].forEach((f) => {
       if (!f) return;
-      const cell = f.type === 'daterange' ? dateRange(ctx, d, f.k, f) : field(ctx, d, f.k, { ph: f.ph, label: f.label, area: true, invalidKey: f.k });
+      const cell = f.type === 'daterange' ? dateRange(ctx, d, f.k, f) : f.type === 'checks' ? checksField(ctx, d, f) : field(ctx, d, f.k, { ph: f.ph, label: f.label, area: true, invalidKey: f.k });
       tr.append(h('th', { class: 'rowh', scope: 'row' }, f.label, f.req && !ctx.ro ? h('span', { class: 'req', title: 'Required' }, '*') : null),
         h('td', { class: 'cell', dataset: { label: f.label } }, cell,
           f.hint && !ctx.ro ? h('div', { class: 'hint', 'data-hint': f.k }, f.hint) : null));
@@ -316,7 +358,7 @@ function buildSheet(s, ctx) {
 function nextRef(s, rows) {
   let max = 0;
   rows.forEach((r) => { const m = /(\d+)\s*$/.exec(r.ref || ''); if (m) max = Math.max(max, +m[1]); });
-  return s.prefix + pad(Math.max(max, rows.length) + 1);
+  return refFmt(s, Math.max(max, rows.length) + 1);
 }
 
 function buildTable(s, ctx) {
@@ -335,7 +377,7 @@ function buildTable(s, ctx) {
           onclick: async () => {
             const filled = !isBlankRow(s.cols, r);
             if (filled && !(await confirmDialog({ title: `Remove ${r.ref || 'this row'}?`, message: 'The content of this row will be deleted from the form. After submission, removals are recorded in the audit trail.', confirmText: 'Remove row', danger: true }))) return;
-            rows.splice(idx, 1); if (!rows.length) rows.push(newRow(s.cols, { ref: s.prefix + '01' }));
+            rows.splice(idx, 1); if (!rows.length) rows.push(newRow(s.cols, hasRefCol(s) ? { ref: refFmt(s, 1) } : {}));
             ctx.touch(); draw();
           },
         }, '×')))))));
@@ -344,7 +386,7 @@ function buildTable(s, ctx) {
   draw();
   const add = ctx.ro ? null : h('button', {
     class: 'btn ghost sm add', type: 'button', onclick: () => {
-      rows.push(newRow(s.cols, { ref: nextRef(s, rows) })); ctx.touch(); draw();
+      rows.push(newRow(s.cols, hasRefCol(s) ? { ref: nextRef(s, rows) } : {})); ctx.touch(); draw();
       const last = $('tbody tr:last-child .inp', body); if (last) last.focus();
     },
   }, '+ Add row');
@@ -449,40 +491,45 @@ function buildChecklist(s, ctx) {
 }
 
 function buildAppendix(ctx) {
-  const ref = (ctx.data.s1.wp_ref || '').trim();
-  const ok = /^CA-[A-Z0-9]+-\d{2,}$/.test(ref);
-  const r = ok ? ref : 'CA-PROC-01';
-  const items = [['Working paper', r], ['Criteria', r + '-CR01'], ['Risk', r + '-R01'], ['Test', r + '-T01'], ['Evidence', r + '-E01'], ['Finding', r + '-F01'], ['Review note', r + '-RN01']];
-  const ap = h('section', { class: 'sec', id: 'sec-appx', dataset: { sec: 'appx' } },
-    h('h2', { class: 'sec-h' }, 'APPENDIX: REFERENCE NAMING STANDARD'),
-    h('ul', { class: 'naming' }, items.map(([k, v], i) => h('li', null, `${k}: `, h('b', { 'data-naming': i }, v), i === 0 ? ' (Compliance Audit - Procurement).' : '.'))),
-    h('p', { class: 'note' }, 'Governance note: This is a DARC working-paper template, not a substitute for the approved audit methodology, engagement programme, applicable professional standards or legal advice. Adapt criteria and procedures to each engagement.'),
-    h('p', { class: 'conf' }, 'CONFIDENTIAL - CONTROLLED AUDIT DOCUMENT'));
-  ap.refresh = () => {
-    const w = (ctx.data.s1.wp_ref || '').trim();
-    const good = /^CA-[A-Z0-9]+-\d{2,}$/.test(w) ? w : 'CA-PROC-01';
-    const suf = ['', '-CR01', '-R01', '-T01', '-E01', '-F01', '-RN01'];
-    $$('[data-naming]', ap).forEach((b, i) => { b.textContent = good + suf[i]; });
+  const t = SCHEMA.template || {};
+  const ap = t.appendix;
+  const kids = [];
+  const goodRef = (w) => (/^[A-Z0-9][A-Z0-9-]{2,}$/.test(w) ? w : (t.ref_hint || 'REF-01'));
+  if (ap && ap.mode === 'naming') {
+    const items = [['Working paper', ''], ['Criteria', '-CR01'], ['Risk', '-R01'], ['Test', '-T01'], ['Evidence', '-E01'], ['Finding', '-F01'], ['Review note', '-RN01']];
+    kids.push(h('h2', { class: 'sec-h' }, ap.title),
+      h('ul', { class: 'naming' }, items.map(([k, v], i) => h('li', null, `${k}: `, h('b', { 'data-naming': v }, goodRef((ctx.data.s1.wp_ref || '').trim()) + v), i === 0 ? ' (Compliance Audit - Procurement).' : '.'))),
+      h('p', { class: 'note' }, 'Governance note: This is a DARC working-paper template, not a substitute for the approved audit methodology, engagement programme, applicable professional standards or legal advice. Adapt criteria and procedures to each engagement.'));
+  } else if (ap && ap.mode === 'lines') {
+    kids.push(h('h2', { class: 'sec-h' }, ap.title), h('ul', { class: 'naming' }, ap.lines.map((l) => h('li', null, l))));
+  }
+  kids.push(h('p', { class: 'conf' }, t.footer || 'CONFIDENTIAL - CONTROLLED AUDIT DOCUMENT'));
+  const el = h('section', { class: 'sec', id: 'sec-appx', dataset: { sec: 'appx' } }, kids);
+  el.refresh = () => {
+    const base = goodRef((ctx.data.s1.wp_ref || '').trim());
+    $$('[data-naming]', el).forEach((b) => { b.textContent = base + b.dataset.naming; });
   };
-  return ap;
+  return el;
 }
 
 function sheetHeader(ctx) {
-  const head = h('header', { class: 'sheet-head' },
-    h('div', { class: 'orgline' }, 'RMS LTD  |  AUDIT, RISK & COMPLIANCE'),
-    h('h1', null, 'STANDARD COMPLIANCE AUDIT WORKING PAPER'),
-    h('p', { class: 'subtitle' }, 'DARC - STANDARD TEMPLATE / AUDIT TOOL'),
-    h('p', { class: 'purpose' }, 'Purpose: provide a consistent record of compliance audit planning, criteria, testing, evidence, exceptions, conclusions and review. Complete all relevant fields. Mark non-applicable fields N/A. The auditor must verify the applicable legal, regulatory, contractual and internal criteria and their effective versions before testing.'));
-  return head;
+  const t = SCHEMA.template || {};
+  return h('header', { class: 'sheet-head' },
+    h('div', { class: 'orgline' }, t.orgline || 'RMS LTD'),
+    t.confline ? h('div', { class: 'confline' }, t.confline) : null,
+    h('h1', null, t.title || 'WORKING PAPER'),
+    t.subtitle ? h('p', { class: 'subtitle' }, t.subtitle) : null,
+    h('p', { class: 'purpose' }, t.purpose || ''));
 }
 
 function metaBar(ctx) {
   const p = ctx.paper;
+  const tname = (SCHEMA.template || {}).name || '';
   if (ctx.ro) {
     return h('div', { class: 'metabar' },
       h('div', { class: 'datestamp' }, h('span', { class: 'ds-l' }, 'Form date'), h('span', { class: 'ds-v' }, fmtDate(ctx.data._meta.form_date))),
       h('div', { class: 'meta-txt' },
-        h('div', null, h('b', null, `Submission #${p.id}`), `  ·  revision ${ctx.rev} of ${p.latest_rev}`),
+        h('div', null, h('b', null, `Submission #${p.id}`), `  ·  revision ${ctx.rev} of ${p.latest_rev}  ·  `, h('span', { class: 'tpl-tag' }, tname)),
         h('div', { class: 'muted' }, ctx.rev === 1 ? `Submitted ${fmtStamp(p.revisions[0].saved_at)} by ${p.revisions[0].saved_by}` : `Revision ${ctx.rev} saved ${fmtStamp(p.revisions[ctx.rev - 1].saved_at)} by ${p.revisions[ctx.rev - 1].saved_by}`)),
       h('div', { class: 'fp', title: 'Fingerprint of this revision. It changes if even one character changes.' }, h('span', { class: 'muted' }, 'Fingerprint'), h('span', { class: 'fp-v' }, ctx.contentHash.slice(0, 12))));
   }
@@ -492,58 +539,79 @@ function metaBar(ctx) {
     h('label', { class: 'datestamp edit' }, h('span', { class: 'ds-l' }, 'Form date'), inp),
     h('div', { class: 'meta-txt' },
       ctx.mode === 'edit'
-        ? [h('div', null, h('b', null, `Editing submission #${p.id}`), `  ·  from revision ${ctx.rev}`), h('div', { class: 'muted' }, 'Saving creates a new revision. The earlier one stays on file.')]
-        : [h('div', null, h('b', null, 'New working paper')), h('div', { class: 'muted' }, 'Pick the date this paper is for. The system also logs the exact time you submit.')]));
+        ? [h('div', null, h('b', null, `Editing submission #${p.id}`), `  ·  from revision ${ctx.rev}  ·  `, h('span', { class: 'tpl-tag' }, tname)), h('div', { class: 'muted' }, 'Saving creates a new revision. The earlier one stays on file.')]
+        : [h('div', null, h('b', null, 'New working paper'), '  ·  ', h('span', { class: 'tpl-tag' }, tname)), h('div', { class: 'muted' }, 'Pick the date this paper is for. The system also logs the exact time you submit.')]));
 }
 
 function buildForm(ctx) {
   const root = h('div', { class: 'sheet' + (ctx.ro ? ' ro' : '') });
   root.append(sheetHeader(ctx), metaBar(ctx));
   const builders = { grid: buildGrid, sheet: buildSheet, table: buildTable, findings: buildFindings, conclusion: buildConclusion, signoff: buildSignoff, checklist: buildChecklist, extra: buildExtra };
-  ctx.secs.forEach((s) => root.append(builders[s.type](s, ctx)));
+  ctx.all.forEach((s) => root.append(builders[s.type](s, ctx)));
   const appx = buildAppendix(ctx);
   root.append(appx);
   root.appx = appx;
+  // sections that depend on the audit type are shown or hidden live; their answers are never deleted
+  root.applyVis = () => { $$('.sec[data-sec]', root).forEach((el) => { const s = ctx.all.find((x) => x.id === el.dataset.sec); if (s) el.classList.toggle('cond-off', !secVisible(s, ctx.data)); }); };
+  root.applyVis();
   return root;
 }
 
 // ---------------------------------------------------------------------------
-// page: section rail
+// progress panel: numbered steps that turn into a green tick when a step is complete
 // ---------------------------------------------------------------------------
-function buildRail(ctx, sheet) {
-  const items = ctx.secs.map((s) => {
-    const bar = h('span', { class: 'bar' }, h('i'));
-    const a = h('a', { href: '#sec-' + s.id, dataset: { target: s.id }, onclick: (e) => { e.preventDefault(); const t = $('#sec-' + s.id); if (t) { t.scrollIntoView({ behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth', block: 'start' }); } } },
-      h('span', { class: 'no' }, s.no), h('span', { class: 'nm' }, s.short), bar);
-    return a;
-  });
-  const appx = h('a', { href: '#sec-appx', dataset: { target: 'appx' }, onclick: (e) => { e.preventDefault(); $('#sec-appx').scrollIntoView({ block: 'start' }); } }, h('span', { class: 'no' }, 'A'), h('span', { class: 'nm' }, 'Naming standard'));
-  const nav = h('nav', { class: 'rail', 'aria-label': 'Sections' }, h('div', { class: 'rail-t' }, 'Sections'), items, appx);
-  const update = () => {
-    ctx.secs.forEach((s, i) => {
-      const st = sectionStats(s, ctx.data);
-      const pct = st.total ? Math.round((st.filled / st.total) * 100) : 0;
-      const a = items[i];
-      $('.bar i', a).style.width = pct + '%';
-      a.classList.toggle('done', pct === 100);
-      a.title = `${st.filled} of ${st.total} filled`;
-    });
+function buildRail(ctx, sheet, onPick) {
+  const wiz = typeof onPick === 'function';
+  const pick = (s) => {
+    if (wiz) { onPick(visSecs(ctx).indexOf(s)); return; }
+    const t = $('#sec-' + s.id); if (t) t.scrollIntoView({ behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth', block: 'start' });
   };
-  nav.update = update;
+  const rows = ctx.all.map((s) => {
+    const circ = h('span', { class: 'rc' }, h('b'));
+    const a = h('a', { href: '#sec-' + s.id, dataset: { target: s.id }, onclick: (e) => { e.preventDefault(); pick(s); } },
+      circ, h('span', { class: 'nm' }, s.short), h('span', { class: 'bar' }, h('i')));
+    const chip = h('a', { href: '#sec-' + s.id, class: 'sc', dataset: { target: s.id }, title: s.short, 'aria-label': s.short, onclick: (e) => { e.preventDefault(); pick(s); } }, h('b'));
+    return { s, a, chip, circ };
+  });
+  const sum = h('div', { class: 'rail-sum' });
+  const obar = h('i');
+  const nav = h('nav', { class: 'rail', 'aria-label': 'Progress' },
+    h('div', { class: 'rail-t' }, 'Your progress'), sum, h('div', { class: 'rail-bar' }, obar), rows.map((r) => r.a));
+  const strip = h('div', { class: 'strip', role: 'navigation', 'aria-label': 'Steps' }, rows.map((r) => r.chip));
+  const update = () => {
+    const vis = visSecs(ctx);
+    let done = 0, counted = 0, n = 0;
+    rows.forEach((r) => {
+      const v = vis.includes(r.s);
+      r.a.hidden = !v; r.chip.hidden = !v;
+      if (!v) return;
+      n++;
+      const st = sectionStats(r.s, ctx.data);
+      const after = r.s.type === 'signoff';
+      const optEmpty = after || (r.s.type === 'extra' && !st.total);
+      const pct = st.total ? Math.round((st.filled / st.total) * 100) : 0;
+      const isDone = pct === 100 && !optEmpty;
+      [r.a, r.chip].forEach((el) => { el.classList.toggle('done', isDone); el.classList.toggle('part', !isDone && pct > 0); el.classList.toggle('opt', optEmpty); });
+      $('.bar i', r.a).style.width = pct + '%';
+      $('b', r.circ).textContent = isDone ? '✓' : String(n);
+      $('b', r.chip).textContent = isDone ? '✓' : String(n);
+      r.a.title = after ? 'Signed after you submit' : (optEmpty ? 'Optional' : `${st.filled} of ${st.total} filled`);
+      if (!optEmpty) { counted++; if (isDone) done++; }
+    });
+    sum.textContent = `${done} of ${counted} steps complete`;
+    obar.style.width = (counted ? Math.round((done / counted) * 100) : 0) + '%';
+  };
+  const setCurrent = (id) => {
+    rows.forEach((r) => { const on = r.s.id === id; r.a.classList.toggle('cur', on); r.chip.classList.toggle('cur', on); r.a.setAttribute('aria-current', on ? 'step' : 'false'); });
+    const cur = rows.find((r) => r.s.id === id);
+    if (cur && cur.chip.offsetParent) strip.scrollLeft = cur.chip.offsetLeft - strip.clientWidth / 2 + cur.chip.offsetWidth / 2;
+  };
+  if (!wiz) {
+    const io = new IntersectionObserver((es) => { es.forEach((e) => { if (e.isIntersecting) setCurrent(e.target.dataset.sec); }); }, { rootMargin: '-15% 0px -75% 0px' });
+    $$('.sec[data-sec]', sheet).forEach((x) => io.observe(x));
+  }
   update();
-  // highlight the section in view
-  const io = new IntersectionObserver((es) => {
-    es.forEach((e) => { if (e.isIntersecting) { $$('a', nav).forEach((a) => a.classList.toggle('cur', a.dataset.target === e.target.dataset.sec)); } });
-  }, { rootMargin: '-15% 0px -75% 0px' });
-  $$('.sec', sheet).forEach((s) => io.observe(s));
-  return nav;
-}
-
-function jumpSelect(secs) {
-  const sel = h('select', { class: 'inp jump', 'aria-label': 'Jump to section', onchange: (e) => { const t = $('#sec-' + e.target.value); if (t) t.scrollIntoView({ block: 'start' }); e.target.value = ''; } },
-    h('option', { value: '' }, 'Jump to section…'),
-    secs.map((s) => h('option', { value: s.id }, secLabel(s))), h('option', { value: 'appx' }, 'Appendix'));
-  return sel;
+  return { nav, strip, update, setCurrent };
 }
 
 // ---------------------------------------------------------------------------
@@ -568,7 +636,8 @@ function topbar(active) {
         h('a', { href: '#/new', class: active === 'new' ? 'on' : '', onclick: nav() }, 'New working paper'),
         h('a', { href: '#/submissions', class: active === 'subs' ? 'on' : '', onclick: nav() }, 'Submissions', COUNT != null ? h('span', { class: 'count' }, COUNT) : null),
         ME.role === 'admin' ? h('a', { href: '#/people', class: active === 'people' ? 'on' : '', onclick: nav() }, 'People') : null,
-        ME.role === 'admin' ? h('a', { href: '#/sections', class: active === 'sections' ? 'on' : '', onclick: nav() }, 'Form sections') : null),
+        ME.role === 'admin' ? h('a', { href: '#/templates', class: active === 'templates' ? 'on' : '', onclick: nav() }, 'Paper types') : null,
+        ME.role === 'admin' ? h('a', { href: '#/backup', class: active === 'backup' ? 'on' : '', onclick: nav() }, 'Backup') : null),
       h('button', { class: 'howbtn', type: 'button', onclick: () => openGuide(0) }, h('span', { 'aria-hidden': 'true' }, '?'), 'How it works'),
       h('div', { class: 'who-wrap' }, btn, menu)));
 }
@@ -689,75 +758,130 @@ function signModal(slot, ctx) {
 // ---------------------------------------------------------------------------
 // page: new working paper
 // ---------------------------------------------------------------------------
-const draftKey = () => `darc.draft.${ME.id}`;
+const draftKeyFor = (tid) => `darc.draft.${ME.id}.${tid}`;
 
-function readDraft() {
-  try { const d = JSON.parse(localStorage.getItem(draftKey())); if (d && d.data) return d; } catch (_) { /* ignore */ }
+function readDraft(tid) {
+  try { const d = JSON.parse(localStorage.getItem(draftKeyFor(tid))); if (d && d.data) return d; } catch (_) { /* ignore */ }
   return null;
 }
 
-async function pageNew(view, banner) {
+// ---------------------------------------------------------------------------
+// page: choose the type of working paper
+// ---------------------------------------------------------------------------
+async function pageChoose(view) {
   view.replaceChildren(h('div', { class: 'loading' }, 'Loading…'));
-  try { await loadSchema(); } catch (e) { if (e.status === 401) return; }
+  try { await loadTemplates(); } catch (e) { if (e.status === 401) return; }
   let list = [];
   try { list = (await api('GET', '/api/papers')).papers; COUNT = list.length; setCount(); } catch (e) { if (e.status === 401) return; }
-  const draft = readDraft();
+  GUARD = null;
+  if (TEMPLATES.length === 1 && ME.role !== 'admin') { location.replace('#/new/' + TEMPLATES[0].id); return; }
+  const cards = TEMPLATES.map((t, i) => {
+    const mine = list.filter((p) => p.template_id === t.id).length;
+    const draft = readDraft(t.id);
+    return h('a', { class: 'tcard c' + (i % 4), href: '#/new/' + t.id },
+      h('span', { class: 'tc-ico', 'aria-hidden': 'true' }, t.name.split(/\s+/).filter((w) => /^[A-Z]/.test(w)).map((w) => w[0]).slice(0, 2).join('').toUpperCase()),
+      h('span', { class: 'tc-name' }, t.name),
+      h('span', { class: 'tc-desc' }, t.description || 'Working paper'),
+      h('span', { class: 'tc-meta' }, draft ? h('b', { class: 'tc-draft' }, 'Draft in progress') : null, h('span', { class: 'muted' }, `${mine} submitted`)),
+      h('span', { class: 'tc-go' }, draft ? 'Continue' : 'Start', ' ›'));
+  });
+  view.replaceChildren(h('main', { class: 'page-narrow' },
+    h('div', { class: 'pagehead' }, h('div', null, h('h1', { class: 'ph1' }, 'New working paper'),
+      h('p', { class: 'muted' }, 'Choose the type of paper you want to fill in. You can submit as many as you need.'))),
+    h('div', { class: 'tgrid' }, cards,
+      ME.role === 'admin' ? h('a', { class: 'tcard add', href: '#/templates' }, h('span', { class: 'tc-ico plus', 'aria-hidden': 'true' }, '+'), h('span', { class: 'tc-name' }, 'Create a new paper type'),
+        h('span', { class: 'tc-desc' }, 'Build a new kind of working paper from scratch, with your own sections, tables and questions.')) : null),
+    h('p', { class: 'muted tc-foot' }, 'Already submitted something? Open ', h('a', { href: '#/submissions' }, 'Submissions'), ' to read, edit, sign or download it.')));
+}
+
+// ---------------------------------------------------------------------------
+// page: new working paper (one step at a time)
+// ---------------------------------------------------------------------------
+async function pageNew(view, tid, banner) {
+  view.replaceChildren(h('div', { class: 'loading' }, 'Loading…'));
+  try { await loadSchema(tid); } catch (e) {
+    if (e.status === 401) return;
+    if (e.status === 404) { location.replace('#/new'); return; }
+    toast(e.message, 'bad'); return;
+  }
+  let list = [];
+  try { list = (await api('GET', '/api/papers')).papers; COUNT = list.length; setCount(); } catch (e) { if (e.status === 401) return; }
+  const T = SCHEMA.template;
+  const draft = readDraft(tid);
   const data = draft ? complete(draft.data) : blankData();
   const snapshot = () => JSON.stringify(data);
-  const start = snapshot();
-  let timer = null;
-  const ctx = { mode: 'new', ro: false, data, secs: activeSecs(), touch: () => { rail.update(); sheet.appx.refresh(); wpCheck(); clearTimeout(timer); timer = setTimeout(save, 500); } };
-  const save = () => { try { if (snapshot() === JSON.stringify(blankData())) { localStorage.removeItem(draftKey()); } else { localStorage.setItem(draftKey(), JSON.stringify({ data, at: new Date().toISOString() })); } stamp.textContent = 'Draft saved on this device ' + new Date().toLocaleTimeString('en-GB', { timeZone: TZ, hour: '2-digit', minute: '2-digit' }); } catch (_) { /* storage full or blocked */ } };
+  const blankSnap = JSON.stringify(blankData());
+  const clientId = uid() + uid();
+  const head = SCHEMA.sections.find((x) => x.id === 's1');
+  const wpField = head && head.fields.find((f) => f.k === 'wp_ref');
+  const wpRe = wpField && wpField.pattern ? new RegExp(wpField.pattern) : null;
+  let timer = null, lastSig = '';
+  const ctx = { mode: 'new', ro: false, data, all: activeSecs(), touch: () => {
+    rail.update(); sheet.appx.refresh(); sheet.applyVis(); wpCheck();
+    const sig = visSecs(ctx).map((x) => x.id).join(','); if (sig !== lastSig) { lastSig = sig; render(); }
+    clearTimeout(timer); timer = setTimeout(save, 500);
+  } };
+  const save = () => {
+    try {
+      if (snapshot() === blankSnap) localStorage.removeItem(draftKeyFor(tid));
+      else localStorage.setItem(draftKeyFor(tid), JSON.stringify({ data, at: new Date().toISOString() }));
+      stamp.textContent = 'Draft saved on this device ' + new Date().toLocaleTimeString('en-GB', { timeZone: TZ, hour: '2-digit', minute: '2-digit' });
+    } catch (_) { /* storage full or blocked */ }
+  };
   const sheet = buildForm(ctx);
-  const rail = buildRail(ctx, sheet);
+  sheet.classList.add('wiz');
   const stamp = h('span', { class: 'muted draft' }, draft ? `Draft restored (saved ${fmtStamp(draft.at)})` : '');
-  const wpInput = $('input[data-field="wp_ref"]', sheet);
   const wpHint = $('[data-hint="wp_ref"]', sheet);
-  const wpCheck = () => { const v = (data.s1.wp_ref || '').trim(); const bad = v && !/^CA-[A-Z0-9]+-\d{2,}$/.test(v); if (wpHint) wpHint.classList.toggle('warn', !!bad); };
+  function wpCheck() { const v = (data.s1.wp_ref || '').trim(); const bad = v && wpRe && !wpRe.test(v); if (wpHint) wpHint.classList.toggle('warn', !!bad); }
 
   const prevBar = h('div', { class: 'prevbar' },
     list.length
       ? [h('div', null, h('b', null, `${list.length} submission${list.length === 1 ? '' : 's'} on file`), h('span', { class: 'muted' }, `  ·  latest: ${list[0].wp_ref || 'untitled'}, form dated ${fmtDate(list[0].form_date)}`)),
-        h('a', { class: 'btn', href: '#/submissions' }, 'Review previous submissions')]
-      : h('div', { class: 'muted' }, 'No submissions yet. Yours will be the first.'));
+        h('div', { class: 'pb-links' }, TEMPLATES.length > 1 ? h('a', { class: 'btn ghost sm', href: '#/new' }, 'Change paper type') : null, h('a', { class: 'btn', href: '#/submissions' }, 'Review previous submissions'))]
+      : [h('div', { class: 'muted' }, 'No submissions yet. Yours will be the first.'), TEMPLATES.length > 1 ? h('a', { class: 'btn ghost sm', href: '#/new' }, 'Change paper type') : null]);
 
   // ---- survey-style steps: one section at a time ----
-  const sections = ctx.secs;
-  const last = sections.length - 1;
+  const steps = () => visSecs(ctx);
   let step = 0;
-  sheet.classList.add('wiz');
   const stepTitle = h('div', { class: 'step-t' });
   const fill = h('i');
-  const stepSel = h('select', { class: 'inp step-sel', 'aria-label': 'Go to step', onchange: (e) => go(+e.target.value) },
-    sections.map((s, i) => h('option', { value: i }, secLabel(s))));
-  const stepbar = h('div', { class: 'stepbar' }, h('div', { class: 'step-row' }, stepTitle, stepSel), h('div', { class: 'step-prog' }, fill));
+  const rail = buildRail(ctx, sheet, (i) => go(i));
+  const stepbar = h('div', { class: 'stepbar' }, h('div', { class: 'step-row' }, stepTitle, h('span', { class: 'muted step-name' })), h('div', { class: 'step-prog' }, fill), rail.strip);
   const backBtn = h('button', { class: 'btn', onclick: () => go(step - 1) }, 'Back');
   const nextBtn = h('button', { class: 'btn primary', onclick: () => go(step + 1) }, 'Next');
   const submitBtn = h('button', { class: 'btn primary', onclick: submit }, 'Submit working paper');
   function render() {
-    $$('.sec', sheet).forEach((el) => el.classList.toggle('cur', el.dataset.sec === sections[step].id || (el.dataset.sec === 'appx' && step === last)));
+    const st = steps(); if (step > st.length - 1) step = st.length - 1;
+    const cur = st[step], lastI = st.length - 1;
+    $$('.sec[data-sec]', sheet).forEach((el) => el.classList.toggle('cur', el.dataset.sec === cur.id || (el.dataset.sec === 'appx' && step === lastI)));
     sheet.classList.toggle('step0', step === 0);
-    stepTitle.textContent = `Step ${step + 1} of ${sections.length}`;
-    fill.style.width = ((step + 1) / sections.length * 100) + '%';
-    stepSel.value = String(step);
-    backBtn.hidden = step === 0; nextBtn.hidden = step === last; submitBtn.hidden = step !== last;
+    stepTitle.textContent = `Step ${step + 1} of ${st.length}`;
+    $('.step-name', stepbar).textContent = cur.short;
+    fill.style.width = ((step + 1) / st.length * 100) + '%';
+    rail.setCurrent(cur.id); rail.update();
+    backBtn.hidden = step === 0; nextBtn.hidden = step === lastI; submitBtn.hidden = step !== lastI;
     sizeAll(sheet);
   }
   function checkHead() {
     $$('.invalid', sheet).forEach((e) => e.classList.remove('invalid'));
     const miss = [];
-    [['wp_ref', 'WP reference'], ['entity', 'Entity / auditee'], ['engagement_title', 'Engagement title']].forEach(([k, l]) => { if (!(data.s1[k] || '').trim()) miss.push([k, l]); });
+    ((head && head.fields) || []).forEach((f) => {
+      if (!f.req) return;
+      const v = data.s1[f.k];
+      const empty = Array.isArray(v) ? !v.length : (v && typeof v === 'object' ? !v.from : !(v || '').trim());
+      if (empty) miss.push([f.k, f.label]);
+    });
     if (!data._meta.form_date) miss.push(['form_date', 'Form date']);
     if (!miss.length) return true;
     step = 0; render();
     const elOf = (k) => (k === 'form_date' ? $('.date-big', sheet) : $(`[data-field="${k}"]`, sheet));
     miss.forEach(([k]) => { const el = elOf(k); if (el) el.classList.add('invalid'); });
-    const first = elOf(miss[0][0]); if (first) { first.scrollIntoView({ block: 'center' }); first.focus(); }
+    const first = elOf(miss[0][0]); if (first) { first.scrollIntoView({ block: 'center' }); if (first.focus) first.focus(); }
     toast(`Fill in ${miss.map((m) => m[1]).join(', ')} first.`, 'bad');
     return false;
   }
   function go(i) {
-    const t = Math.max(0, Math.min(last, i));
+    const t = Math.max(0, Math.min(steps().length - 1, i));
     if (t > 0 && step === 0 && !checkHead()) return;
     step = t; render(); window.scrollTo(0, 0);
   }
@@ -766,34 +890,38 @@ async function pageNew(view, banner) {
     h('div', { class: 'ab-r' }, h('button', { class: 'btn ghost', onclick: discard }, 'Clear form'), nextBtn, submitBtn));
 
   async function discard() {
-    const dirty = snapshot() !== JSON.stringify(blankData());
+    const dirty = snapshot() !== blankSnap;
     if (dirty && !(await confirmDialog({ title: 'Clear the whole form?', message: 'Everything you have typed on this device will be removed. Submitted papers are not affected.', confirmText: 'Clear form', danger: true }))) return;
-    localStorage.removeItem(draftKey()); pageNew(view);
+    localStorage.removeItem(draftKeyFor(tid)); pageNew(view, tid);
   }
 
+  let busy = false;
   async function submit() {
-    if (!checkHead()) return;
+    if (busy || !checkHead()) return;
+    busy = true; submitBtn.disabled = true; submitBtn.textContent = 'Submitting…';
     const clean = tidy(data);
-    submitBtn.disabled = true;
     try {
-      const r = await api('POST', '/api/papers', { data: clean });
-      localStorage.removeItem(draftKey());
-      COUNT = (COUNT || 0) + 1; setCount();
+      const r = await api('POST', '/api/papers', { template: tid, data: clean, client_id: clientId });
+      localStorage.removeItem(draftKeyFor(tid));
+      if (!r.duplicate) { COUNT = (COUNT || 0) + 1; setCount(); }
       window.scrollTo(0, 0);
-      pageNew(view, { id: r.id, ref: clean.s1.wp_ref, date: clean._meta.form_date });
-    } catch (e) { toast(e.message, 'bad'); submitBtn.disabled = false; }
+      pageNew(view, tid, { id: r.id, ref: clean.s1.wp_ref, date: clean._meta.form_date, tpl: T.name });
+    } catch (e) {
+      busy = false; submitBtn.disabled = false; submitBtn.textContent = 'Submit working paper';
+      toast(e.network ? 'No connection. Your answers are safe on this device. Press Submit again when you are back online.' : e.message, 'bad');
+    }
   }
 
   GUARD = null;
-  const layout = h('div', { class: 'layout' }, rail, h('main', { class: 'main' },
-    banner ? h('div', { class: 'banner ok' }, h('div', null, h('b', null, `Submitted ${banner.ref}`), `, form dated ${fmtDate(banner.date)}, saved as submission #${banner.id}. The form below is blank for your next paper.`), h('a', { class: 'btn sm', href: '#/paper/' + banner.id }, 'View submission')) : null,
+  const layout = h('div', { class: 'layout has-rail' }, rail.nav, h('main', { class: 'main' },
+    banner ? h('div', { class: 'banner ok' }, h('div', null, h('b', null, `Submitted ${banner.ref}`), `, form dated ${fmtDate(banner.date)}, saved as submission #${banner.id}. The form below is blank for your next ${banner.tpl || 'paper'}.`), h('a', { class: 'btn sm', href: '#/paper/' + banner.id }, 'View submission')) : null,
     prevBar, stepbar, sheet, bar));
   view.replaceChildren(layout);
+  lastSig = visSecs(ctx).map((x) => x.id).join(',');
   render(); wpCheck();
   if (!draft) save();
   window.__onresize = () => sizeAll(sheet);
 }
-
 // ---------------------------------------------------------------------------
 // page: submissions list
 // ---------------------------------------------------------------------------
@@ -811,22 +939,27 @@ const sigState = (p) => { const n = Object.values(p.signatures).filter((v) => v 
 async function pageSubmissions(view) {
   view.replaceChildren(h('div', { class: 'loading' }, 'Loading…'));
   GUARD = null;
-  let all = [];
-  try { all = (await api('GET', '/api/papers')).papers; COUNT = all.length; $('.tabs .count') && ($('.tabs .count').textContent = COUNT); } catch (e) { if (e.status === 401) return; toast(e.message, 'bad'); }
-  let filter = 'all';
+  let all = [], total = 0;
+  try { const r0 = await api('GET', '/api/papers'); all = r0.papers; total = r0.total || all.length; COUNT = total; $('.tabs .count') && ($('.tabs .count').textContent = COUNT); } catch (e) { if (e.status === 401) return; toast(e.message, 'bad'); }
+  let filter = 'all', tfilter = 'all';
+  try { await loadTemplates(); } catch (_) { /* keep going */ }
   const q = h('input', { class: 'inp search', type: 'search', placeholder: 'Search by WP reference, title, entity or person', 'aria-label': 'Search submissions' });
   const chips = h('div', { class: 'chips' });
+  const tchips = h('div', { class: 'chips tchips' });
   const out = h('div', { class: 'list-out' });
+  const capNote = total > all.length ? h('p', { class: 'muted small' }, `Showing the newest ${all.length.toLocaleString()} of ${total.toLocaleString()} papers.`) : null;
   const F = [['all', 'All'], ['open', 'Awaiting signatures'], ['full', 'Fully signed'], ['resign', 'Needs signing again']];
   const draw = () => {
     const t = q.value.trim().toLowerCase();
-    const rows = all.filter((p) => (filter === 'all' || sigState(p) === filter) && (!t || [p.wp_ref, p.title, p.entity, p.created_by, p.form_date, '#' + p.id].join(' ').toLowerCase().includes(t)));
+    const rows = all.filter((p) => (filter === 'all' || sigState(p) === filter) && (tfilter === 'all' || p.template_id === tfilter) && (!t || [p.wp_ref, p.title, p.entity, p.created_by, p.form_date, '#' + p.id, p.template_name].join(' ').toLowerCase().includes(t)));
+    const kinds = [...new Set(all.map((p) => p.template_id))];
+    tchips.replaceChildren(...(kinds.length > 1 ? [h('button', { class: 'chip flat' + (tfilter === 'all' ? ' on' : ''), onclick: () => { tfilter = 'all'; draw(); } }, 'All paper types'), ...kinds.map((k) => h('button', { class: 'chip flat' + (tfilter === k ? ' on' : ''), onclick: () => { tfilter = k; draw(); } }, tplName(k) || k, h('span', { class: 'n' }, all.filter((p) => p.template_id === k).length)))] : []));
     chips.replaceChildren(...F.map(([k, l]) => h('button', { class: 'chip flat' + (filter === k ? ' on' : ''), onclick: () => { filter = k; draw(); } }, l, h('span', { class: 'n' }, k === 'all' ? all.length : all.filter((p) => sigState(p) === k).length))));
     out.replaceChildren(rows.length
       ? h('table', { class: 'list' },
         h('thead', null, h('tr', null, ['Working paper', 'Engagement', 'Form date', 'Submitted', 'Rev.', 'Sign-off', 'Review status'].map((t2) => h('th', { scope: 'col' }, t2)))),
         h('tbody', null, rows.map((p) => h('tr', { class: 'clickable', tabIndex: 0, onclick: () => { location.hash = '#/paper/' + p.id; }, onkeydown: (e) => { if (e.key === 'Enter') location.hash = '#/paper/' + p.id; } },
-          h('td', { dataset: { label: 'Working paper' } }, h('a', { class: 'ref', href: '#/paper/' + p.id, onclick: (e) => e.stopPropagation() }, p.wp_ref || 'No reference'), h('div', { class: 'muted' }, `#${p.id}`)),
+          h('td', { dataset: { label: 'Working paper' } }, h('a', { class: 'ref', href: '#/paper/' + p.id, onclick: (e) => e.stopPropagation() }, p.wp_ref || 'No reference'), h('div', { class: 'muted' }, `#${p.id}`), h('div', null, h('span', { class: 'tpl-tag' }, p.template_name))),
           h('td', { dataset: { label: 'Engagement' } }, h('div', null, p.title || 'Untitled'), h('div', { class: 'muted' }, p.entity)),
           h('td', { dataset: { label: 'Form date' } }, fmtDate(p.form_date)),
           h('td', { dataset: { label: 'Submitted' } }, h('div', null, fmtStamp(p.created_at)), h('div', { class: 'muted' }, p.created_by)),
@@ -839,13 +972,15 @@ async function pageSubmissions(view) {
   view.replaceChildren(h('main', { class: 'page-narrow' },
     h('div', { class: 'pagehead' }, h('div', null, h('h1', { class: 'ph1' }, 'Submissions'), h('p', { class: 'muted' }, 'Every submitted working paper, newest first. Open one to read it, edit it, sign it or see its audit trail.')),
       h('a', { class: 'btn primary', href: '#/new' }, 'New working paper')),
-    h('div', { class: 'toolbar' }, q, chips), out));
+    h('div', { class: 'toolbar' }, q, tchips, chips), capNote, out));
   draw();
 }
 
 // ---------------------------------------------------------------------------
 // page: people (admin)
 // ---------------------------------------------------------------------------
+const SIGN_LINES = [{ k: 'prepared', label: 'Prepared by' }, { k: 'review1', label: 'Reviewed by 1' }, { k: 'review2', label: 'Reviewed by 2' }];
+
 function genPassword() {
   const abc = 'abcdefghijkmnpqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789';
   const a = new Uint32Array(10); crypto.getRandomValues(a);
@@ -876,7 +1011,7 @@ async function pagePeople(view) {
   const pw = h('input', { class: 'inp box', 'aria-label': 'Password', autocomplete: 'off', spellcheck: false });
   pw.value = genPassword();
   const role = h('select', { class: 'inp box sel', 'aria-label': 'Role' }, h('option', { value: 'user' }, 'Auditor (fills in and edits papers)'), h('option', { value: 'admin' }, 'Administrator (also manages people)'));
-  const slot = h('select', { class: 'inp box sel', 'aria-label': 'Signs as' }, h('option', { value: '' }, 'Does not sign'), SCHEMA.sections.find((x) => x.id === 's11').slots.map((x) => h('option', { value: x.k }, x.label)));
+  const slot = h('select', { class: 'inp box sel', 'aria-label': 'Signs as' }, h('option', { value: '' }, 'Does not sign'), SIGN_LINES.map((x) => h('option', { value: x.k }, x.label)));
   let edited = false;
   user.addEventListener('input', () => { edited = true; });
   name.addEventListener('input', () => { if (!edited) user.value = name.value.trim().split(/\s+/)[0].toLowerCase().replace(/[^a-z0-9._-]/g, ''); });
@@ -926,11 +1061,12 @@ async function pagePeople(view) {
 // ---------------------------------------------------------------------------
 async function pagePaper(view, pid, sub, revParam) {
   view.replaceChildren(h('div', { class: 'loading' }, 'Loading…'));
-  try { await loadSchema(); } catch (e) { if (e.status === 401) return; }
   let p;
   try { p = await api('GET', `/api/papers/${pid}` + (revParam ? `?rev=${revParam}` : '')); } catch (e) {
+    if (e.status === 401) return;
     view.replaceChildren(h('main', { class: 'page-narrow' }, h('div', { class: 'empty' }, h('p', null, e.message), h('a', { class: 'btn', href: '#/submissions' }, 'Back to submissions')))); return;
   }
+  SCHEMA = p.schema;
   const data = complete(p.data);
   const editing = sub === 'edit';
   if (editing && p.rev_no !== p.latest_rev) { location.hash = `#/paper/${pid}/edit`; return; }
@@ -940,13 +1076,13 @@ async function pagePaper(view, pid, sub, revParam) {
   const head = h('div', { class: 'pagehead tight' },
     h('div', null,
       h('a', { class: 'crumb', href: '#/submissions', onclick: nav() }, '‹ Submissions'),
-      h('h1', { class: 'ph1' }, wp, h('span', { class: 'ph-sub' }, data.s1.engagement_title || '')),
+      h('h1', { class: 'ph1' }, wp, h('span', { class: 'ph-sub' }, data.s1.engagement_title || ''), h('span', { class: 'tpl-tag big' }, SCHEMA.template.name)),
     ),
     null);
 
   if (sub === 'audit') { location.hash = `#/paper/${pid}`; return; }
 
-  const ctx = { mode: editing ? 'edit' : 'view', ro: !editing, data, secs: secsFor(data), paper: p, rev: p.rev_no, isLatest, sigs: p.signatures, contentHash: p.content_hash, touch: () => { if (!ctx.ro) { rail.update(); sheet.appx.refresh(); updateSave(); } } };
+  const ctx = { mode: editing ? 'edit' : 'view', ro: !editing, data, all: secsFor(data), paper: p, rev: p.rev_no, isLatest, sigs: p.signatures, contentHash: p.content_hash, touch: () => { if (!ctx.ro) { rail.update(); sheet.appx.refresh(); sheet.applyVis(); updateSave(); } } };
   const original = JSON.stringify(data);
   const sheet = buildForm(ctx);
   const rail = buildRail(ctx, sheet);
@@ -977,7 +1113,7 @@ async function pagePaper(view, pid, sub, revParam) {
       h('div', { class: 'ab-r' },
         h('a', { class: 'btn ghost', href: `/api/papers/${pid}/download?rev=${p.rev_no}`, download: '' }, 'Download Word'),
         h('button', { class: 'btn ghost', onclick: () => window.print() }, 'Print or save as PDF'),
-        h('button', { class: 'btn ghost', onclick: async () => { localStorage.setItem(draftKey(), JSON.stringify({ data: dupe(data), at: new Date().toISOString() })); toast('Copied into a new form'); location.hash = '#/new'; } }, 'Start a new form from this'),
+        h('button', { class: 'btn ghost', onclick: async () => { localStorage.setItem(draftKeyFor(p.template), JSON.stringify({ data: dupe(data), at: new Date().toISOString() })); toast('Copied into a new form'); location.hash = '#/new/' + p.template; } }, 'Start a new form from this'),
         isLatest ? h('a', { class: 'btn primary', href: `#/paper/${pid}/edit` }, 'Edit') : h('a', { class: 'btn primary', href: `#/paper/${pid}` }, 'Go to latest revision')));
   }
   function updateSave() { if (window.__updateSave) window.__updateSave(); }
@@ -989,9 +1125,9 @@ async function pagePaper(view, pid, sub, revParam) {
   if (!isLatest && !editing) notes.push(h('div', { class: 'banner warn' }, h('div', null, h('b', null, `Revision ${p.rev_no} is not the current version.`), ` It was replaced on ${fmtStamp(p.revisions[p.rev_no].saved_at)}. Reason given: “${p.revisions[p.rev_no].reason}”.`)));
   if (editing) notes.push(h('div', { class: 'banner info' }, h('div', null, 'Editing creates revision ' + (p.latest_rev + 1) + '. The original text stays on file and every change is listed in the audit trail. Existing signatures will need to be signed again.')));
 
-  const layout = h('div', { class: 'layout' }, rail, h('main', { class: 'main' }, head, notes,
+  const layout = h('div', { class: 'layout has-rail' }, rail.nav, h('main', { class: 'main' }, head, notes,
     !editing && p.revisions.length > 1 ? h('div', { class: 'revbar' }, h('span', { class: 'muted' }, 'Viewing'), revSel) : null,
-    h('div', { class: 'jumpwrap' }, jumpSelect(ctx.secs)), sheet,
+    h('div', { class: 'stepbar plain' }, rail.strip), sheet,
     editing ? null : historyBox(pid, p),
     h('p', { class: 'printmeta' }, `Printed ${fmtStamp(new Date().toISOString())} by ${ME.name}. Submission #${pid}, revision ${p.rev_no}, fingerprint ${p.content_hash.slice(0, 12)}.`), bar));
   view.replaceChildren(layout);
@@ -1015,7 +1151,8 @@ function dupe(data) {
   // Copy for "start a new form from this": fresh row ids, today's date, results kept, sign-offs not carried.
   const d = clone(data);
   d._meta.form_date = todayStr();
-  d.s11.review_status = '';
+  const so = SCHEMA.sections.find((x) => x.type === 'signoff');
+  if (so && d[so.id]) d[so.id].review_status = '';
   SCHEMA.sections.forEach((s) => { if ((s.type === 'table' || s.type === 'findings') && d[s.id]) d[s.id].forEach((r) => { r._id = uid(); }); });
   return d;
 }
@@ -1115,72 +1252,151 @@ function buildExtra(s, ctx) {
 }
 
 // ---------------------------------------------------------------------------
-// page: form sections (admin)
+// page: paper types and their sections (admin)
 // ---------------------------------------------------------------------------
-async function pageFormSections(view) {
+async function pageTemplates(view) {
   GUARD = null;
   if (ME.role !== 'admin') { location.hash = '#/new'; return; }
   view.replaceChildren(h('div', { class: 'loading' }, 'Loading…'));
-  const listBox = h('div');
-  let kind = 'table';
-  const title = h('input', { class: 'inp box', placeholder: 'e.g. Follow-up actions', 'aria-label': 'Section title', autocomplete: 'off' });
-  const note = h('input', { class: 'inp box', placeholder: 'Optional short instruction shown above the section', 'aria-label': 'Instruction', autocomplete: 'off' });
-  const cols = h('textarea', { class: 'inp box', rows: 4, 'aria-label': 'Columns or questions', spellcheck: 'true' });
-  const colsLab = h('span');
-  const seg = h('div', { class: 'seg', role: 'tablist' },
-    h('button', { class: 'on', dataset: { k: 'table' }, type: 'button', onclick: () => setKind('table') }, 'Table (people can add rows)'),
-    h('button', { dataset: { k: 'questions' }, type: 'button', onclick: () => setKind('questions') }, 'Questions (one text box each)'));
-  function setKind(k) {
-    kind = k; $$('button', seg).forEach((b) => b.classList.toggle('on', b.dataset.k === k));
-    colsLab.textContent = k === 'table' ? 'Column headings, one per line' : 'Questions or items, one per line';
-    cols.placeholder = k === 'table' ? 'Action\nOwner\nDue date' : 'Who attended the visit?\nWhat was observed?';
-  }
-  setKind('table');
+  const holder = h('div');
+  const name = h('input', { class: 'inp box', placeholder: 'e.g. Stores and inventory audit', 'aria-label': 'Paper type name', autocomplete: 'off' });
+  const desc = h('input', { class: 'inp box', placeholder: 'Optional one-line description', 'aria-label': 'Description', autocomplete: 'off' });
   const err = h('div', { class: 'form-err', role: 'alert' });
-  const addBtn = h('button', { class: 'btn primary', type: 'button', onclick: async () => {
-    err.textContent = '';
-    const list = cols.value.split('\n').map((x) => x.trim()).filter(Boolean);
-    addBtn.disabled = true;
-    try {
-      const r = await api('POST', '/api/form-sections', { title: title.value, note: note.value, kind, columns: list });
-      toast(`Section ${r.no} added. Everyone sees it in new papers.`, 'ok');
-      title.value = ''; note.value = ''; cols.value = ''; await load();
-    } catch (e) { err.textContent = e.message; } finally { addBtn.disabled = false; }
-  } }, 'Add section');
+  const createBtn = h('button', { class: 'btn primary', type: 'button', onclick: async () => {
+    err.textContent = ''; createBtn.disabled = true;
+    try { const r = await api('POST', '/api/templates', { name: name.value, description: desc.value }); toast('Paper type created. Now add its sections.', 'ok'); location.hash = '#/templates/' + r.id + '/edit'; }
+    catch (e) { err.textContent = e.message; } finally { createBtn.disabled = false; }
+  } }, 'Create and open the editor');
 
   async function load() {
-    const r = await api('GET', '/api/form-sections');
-    listBox.replaceChildren(r.sections.length
-      ? h('table', { class: 'list people' }, h('thead', null, h('tr', null, ['Step', 'Section', 'Layout', 'Status', ''].map((t) => h('th', { scope: 'col' }, t)))),
-        h('tbody', null, r.sections.map((x) => h('tr', { class: x.active ? '' : 'off' },
-          h('td', { dataset: { label: 'Step' } }, h('b', null, x.no)),
-          h('td', { dataset: { label: 'Section' } }, h('b', null, x.title), h('div', { class: 'muted' }, x.cols.join('  ·  '))),
-          h('td', { dataset: { label: 'Layout' } }, x.kind === 'table' ? 'Table' : 'Questions'),
-          h('td', { dataset: { label: 'Status' } }, x.active ? 'Shown in new papers' : 'Archived'),
-          h('td', { class: 'acts' }, h('button', { class: 'btn ghost sm', onclick: async () => {
-            if (x.active && !(await confirmDialog({ title: `Archive “${x.title}”?`, message: 'It will no longer appear in new papers. Papers that already contain it keep their answers and still show it.', confirmText: 'Archive' }))) return;
-            try { await api('POST', `/api/form-sections/${x.id}/active`, { active: !x.active }); await load(); } catch (e) { toast(e.message, 'bad'); }
-          } }, x.active ? 'Archive' : 'Restore'))))))
-      : h('div', { class: 'xempty' }, 'No extra sections yet. The paper has its 12 standard sections.'));
+    const r = await api('GET', '/api/admin/templates');
+    await loadTemplates();
+    holder.replaceChildren(...r.templates.map((t) => {
+      const archived = t.active === false;
+      return h('section', { class: 'people-card tpl' + (archived ? ' off' : '') },
+        h('div', { class: 'tpl-h' },
+          h('div', null, h('h2', null, t.name), h('p', { class: 'muted' }, t.description || (t.builtin ? 'Built-in paper type' : 'Custom paper type')),
+            h('p', { class: 'muted small' }, t.edited ? `Reworded: version ${t.version}, last saved by ${t.edited_by} on ${fmtStamp(t.edited_at)}.` : 'Original wording.')),
+          h('div', { class: 'tpl-actions' },
+            h('span', { class: 'badge' + (t.builtin ? '' : ' own') }, t.builtin ? 'Built in' : 'Created by you'),
+            h('span', { class: 'muted' }, `${t.papers} paper${t.papers === 1 ? '' : 's'}`))),
+        h('div', { class: 'add-actions' },
+          h('a', { class: 'btn primary', href: '#/templates/' + t.id + '/edit' }, 'Edit sections and wording'),
+          h('button', { class: 'btn ghost', type: 'button', onclick: async () => {
+            if (!archived && !(await confirmDialog({ title: `Hide “${t.name}”?`, message: 'People will no longer be able to start new papers of this type. Papers already submitted stay exactly as they are and can still be opened, edited and downloaded. You can show it again at any time.', confirmText: 'Hide it' }))) return;
+            try { await api('POST', `/api/templates/${t.id}/active`, { active: archived }); await load(); } catch (e) { toast(e.message, 'bad'); }
+          } }, archived ? 'Show again' : 'Hide from the list')));
+    }));
   }
-  const lab = (t, el, cls) => h('label', { class: 'fld ' + (cls || '') }, typeof t === 'string' ? h('span', null, t) : t, el);
   view.replaceChildren(h('main', { class: 'page-narrow' },
-    h('div', { class: 'pagehead' }, h('div', null, h('h1', { class: 'ph1' }, 'Form sections'),
-      h('p', { class: 'muted' }, 'Add new standard sections to the working paper whenever you need them. No code changes.'))),
-    h('div', { class: 'how-box' },
-      h('div', null, h('b', null, 'Three ways to get more pages')),
-      h('ol', null,
-        h('li', null, h('b', null, 'Add a section here.'), ' Everyone sees it as a new step (13, 14 …) in every new paper.'),
-        h('li', null, h('b', null, 'Extra pages inside a paper.'), ' Anyone can add as many as they like on the last step, “Additional pages”.'),
-        h('li', null, h('b', null, 'Submit as many papers as you want.'), ' There is no limit.')),
-      h('p', { class: 'muted' }, 'The 12 standard sections stay exactly as on the paper. Papers already submitted are never changed.')),
-    h('section', { class: 'people-card' }, h('h2', null, 'Add a section'),
-      h('div', { class: 'add-grid' }, lab('Section title', title), lab('Instruction (optional)', note)),
-      h('div', { class: 'fld', style: 'margin-top:12px' }, h('span', null, 'How should people fill it in?'), seg),
-      h('div', { class: 'fld', style: 'margin-top:12px' }, colsLab, cols),
-      err, h('div', { class: 'add-actions' }, addBtn)),
-    h('h2', { class: 'sub-h' }, 'Sections you have added'), listBox));
+    h('div', { class: 'pagehead' }, h('div', null, h('h1', { class: 'ph1' }, 'Paper types'),
+      h('p', { class: 'muted' }, 'Change the forms people fill in, or create new ones. No code, no re-upload.'))),
+    h('div', { class: 'how-box' }, h('b', null, 'What you can do here'), h('ol', null,
+      h('li', null, h('b', null, 'Reword or reduce a form:'), ' press “Edit sections and wording”. Change any heading or column, remove sections you do not need, move them, or add new ones.'),
+      h('li', null, h('b', null, 'Create a new kind of paper:'), ' name it below, then build it in the same editor.'),
+      h('li', null, h('b', null, 'Extra pages inside one paper:'), ' anyone can add these on the last step of any paper.')),
+      h('p', { class: 'muted' }, 'Papers already submitted keep the wording they were filled in with.')),
+    h('section', { class: 'people-card' }, h('h2', null, 'Create a new paper type'),
+      h('div', { class: 'add-grid' }, h('label', { class: 'fld' }, h('span', null, 'Name'), name), h('label', { class: 'fld' }, h('span', null, 'Description'), desc)),
+      err, h('div', { class: 'add-actions' }, createBtn)),
+    h('h2', { class: 'sub-h' }, 'Your paper types'), holder));
   await load();
+}
+
+// ---------------------------------------------------------------------------
+// page: backup and restore (admin)
+// ---------------------------------------------------------------------------
+const fmtBytes = (n) => (n >= 1048576 ? (n / 1048576).toFixed(1) + ' MB' : Math.max(1, Math.round(n / 1024)) + ' KB');
+
+async function pageBackup(view) {
+  GUARD = null;
+  if (ME.role !== 'admin') { location.hash = '#/new'; return; }
+  view.replaceChildren(h('div', { class: 'loading' }, 'Loading…'));
+  let info;
+  try { info = await api('GET', '/api/backups'); } catch (e) { if (e.status === 401) return; toast(e.message, 'bad'); return; }
+  const n = info.now;
+  const restoreBox = h('div', { class: 'restore-box' });
+  const fileIn = h('input', { type: 'file', accept: '.zip,.db', class: 'sr', id: 'bk-file' });
+  const dropLabel = h('label', { class: 'dropzone', for: 'bk-file' }, h('b', null, 'Choose your backup zip'), h('span', { class: 'muted' }, 'or drop it here. Do not unzip it.'));
+  const counts = (c) => `${c.papers} paper${c.papers === 1 ? '' : 's'}, ${c.revisions} saved version${c.revisions === 1 ? '' : 's'}, ${c.signatures} signature${c.signatures === 1 ? '' : 's'}, ${c.people} ${c.people === 1 ? 'person' : 'people'}, ${c.paper_types} paper type${c.paper_types === 1 ? '' : 's'}`;
+
+  function showChecking(text) { restoreBox.replaceChildren(h('div', { class: 'checking' }, h('span', { class: 'spin', 'aria-hidden': 'true' }), text)); }
+  function showError(msg) { restoreBox.replaceChildren(h('div', { class: 'verdict bad' }, 'This cannot be restored'), h('p', null, msg), h('button', { class: 'btn', type: 'button', onclick: () => restoreBox.replaceChildren() }, 'Try another file')); }
+  function showSummary(r) {
+    const s = r.summary;
+    const pw = h('input', { class: 'inp box', type: 'password', autocomplete: 'current-password', 'aria-label': 'Your password' });
+    const cf = h('input', { class: 'inp box', placeholder: 'RESTORE', autocomplete: 'off', 'aria-label': 'Type RESTORE', spellcheck: false });
+    const err = h('div', { class: 'form-err', role: 'alert' });
+    const go = h('button', { class: 'btn danger', type: 'button', disabled: true, onclick: async () => {
+      err.textContent = ''; go.disabled = true; go.textContent = 'Restoring…';
+      try {
+        const x = await api('POST', '/api/restore/apply', { token: r.token, password: pw.value, confirm: cf.value });
+        restoreBox.replaceChildren(h('div', { class: 'verdict ok' }, 'Restored'), h('p', null, `The system now contains: ${counts(x.counts)}.`),
+          h('p', { class: 'muted' }, `A copy of what was here before is kept as ${x.safety_copy}. You are being signed out so you can sign in with the restored accounts.`));
+        setTimeout(() => { ME = null; location.hash = '#/new'; location.reload(); }, 3500);
+      } catch (e) { err.textContent = e.message; go.disabled = false; go.textContent = 'Restore this backup'; }
+    } }, 'Restore this backup');
+    const check = () => { go.disabled = !(pw.value && cf.value.trim().toUpperCase() === 'RESTORE'); };
+    pw.addEventListener('input', check); cf.addEventListener('input', check);
+    restoreBox.replaceChildren(
+      h('div', { class: 'verdict ok' }, 'This is a healthy backup'),
+      h('ul', { class: 'facts' },
+        h('li', null, h('b', null, 'File: '), r.label),
+        s.made_at ? h('li', null, h('b', null, 'Made on: '), fmtStamp(s.made_at)) : null,
+        h('li', null, h('b', null, 'Contains: '), counts(s.counts)),
+        s.last_activity ? h('li', null, h('b', null, 'Last paper saved in it: '), fmtStamp(s.last_activity)) : null,
+        h('li', null, h('b', null, 'Tamper check: '), 'passed (every saved version and signature matches its fingerprint)')),
+      h('div', { class: 'warnbox' }, h('b', null, 'Restoring replaces everything in the system now'),
+        h('p', null, `Right now the system holds: ${counts(r.now || n)}. All of it will be replaced by the backup. A safety copy of the current state is saved first, so you can undo this.`)),
+      h('div', { class: 'add-grid' }, h('label', { class: 'fld' }, h('span', null, 'Your password'), pw), h('label', { class: 'fld' }, h('span', null, 'Type RESTORE to confirm'), cf)),
+      err, h('div', { class: 'add-actions' }, go, h('button', { class: 'btn ghost', type: 'button', onclick: () => restoreBox.replaceChildren() }, 'Cancel')));
+  }
+  async function inspectUpload(file) {
+    if (!file) return;
+    showChecking(`Checking ${file.name}…`);
+    const fd = new FormData(); fd.append('file', file);
+    try {
+      const resp = await fetch('/api/restore/inspect', { method: 'POST', body: fd, credentials: 'same-origin', headers: { 'X-Requested-With': 'darc' } });
+      const j = await resp.json().catch(() => ({}));
+      if (!resp.ok) { if (resp.status === 401) { ME = null; renderApp(); return; } showError(j.error || 'That file could not be checked.'); return; }
+      showSummary(j);
+    } catch (_) { showError('The upload did not finish. Check your connection and try again.'); }
+  }
+  async function inspectStored(b) {
+    showChecking('Checking that backup…'); restoreBox.scrollIntoView({ block: 'center' });
+    try { showSummary(await api('POST', '/api/restore/inspect', { folder: b.folder === 'before_restore' ? 'before_restore' : 'auto', name: b.name })); }
+    catch (e) { showError(e.message); }
+  }
+  fileIn.addEventListener('change', () => { inspectUpload(fileIn.files[0]); fileIn.value = ''; });
+  ['dragover', 'dragenter'].forEach((ev) => dropLabel.addEventListener(ev, (e) => { e.preventDefault(); dropLabel.classList.add('over'); }));
+  ['dragleave', 'drop'].forEach((ev) => dropLabel.addEventListener(ev, (e) => { e.preventDefault(); dropLabel.classList.remove('over'); }));
+  dropLabel.addEventListener('drop', (e) => { const f = e.dataTransfer && e.dataTransfer.files[0]; if (f) inspectUpload(f); });
+
+  const auto = info.backups;
+  view.replaceChildren(h('main', { class: 'page-narrow' },
+    h('div', { class: 'pagehead' }, h('div', null, h('h1', { class: 'ph1' }, 'Backup and restore'),
+      h('p', { class: 'muted' }, 'Keep a safe copy of everything, and put it back if anything is ever lost.'))),
+    h('div', { class: 'how-box' }, h('b', null, 'In short'), h('ol', null,
+      h('li', null, h('b', null, 'Back up:'), ' press “Download backup”. You get one zip file with everything in it.'),
+      h('li', null, h('b', null, 'Keep it safe:'), ' save the zip on another computer, a drive or your email.'),
+      h('li', null, h('b', null, 'Restore:'), ' choose that same zip below. Nothing needs unzipping or installing.'))),
+    h('section', { class: 'people-card' }, h('h2', null, '1. Back up now'),
+      h('p', { class: 'muted' }, `The system currently holds ${counts(n)}.`),
+      h('div', { class: 'add-actions' },
+        h('a', { class: 'btn primary big', href: '/api/backup/download', download: '', onclick: () => toast('Backup downloading. Keep the file somewhere safe.', 'ok') }, '⬇  Download backup (zip)'),
+        h('span', { class: 'muted' }, 'It contains confidential information, so store it carefully.'))),
+    h('section', { class: 'people-card' }, h('h2', null, '2. Restore from a backup'),
+      h('p', { class: 'muted' }, 'Use this if something was lost or damaged, or to move everything to a new installation. The file is checked before anything is changed.'),
+      fileIn, dropLabel, restoreBox),
+    h('section', { class: 'people-card' }, h('h2', null, 'Automatic backups on the server'),
+      h('p', { class: 'muted' }, `The system also saves a copy by itself every ${info.info.every_hours} hours and keeps the last ${info.info.keep}. They live on the same disk as the data, so still download a zip regularly.`),
+      auto.length ? h('table', { class: 'list people' }, h('thead', null, h('tr', null, ['Saved', 'Size', 'Type', ''].map((x) => h('th', { scope: 'col' }, x)))),
+        h('tbody', null, auto.slice(0, 20).map((b) => h('tr', null,
+          h('td', { dataset: { label: 'Saved' } }, fmtStamp(b.made_at)), h('td', { dataset: { label: 'Size' } }, fmtBytes(b.bytes)), h('td', { dataset: { label: 'Type' } }, b.kind),
+          h('td', { class: 'acts' }, h('a', { class: 'btn ghost sm', href: `/api/backups/${b.folder === 'before_restore' ? 'before_restore' : 'auto'}/${encodeURIComponent(b.name)}`, download: '' }, 'Download zip'),
+            h('button', { class: 'btn ghost sm', type: 'button', onclick: () => inspectStored(b) }, 'Restore this one'))))))
+        : h('div', { class: 'xempty' }, 'No automatic backup has been made yet. The first one appears shortly after the system starts.')),
+    h('p', { class: 'muted small' }, 'Tip: on Railway, also turn on volume backups for the disk that holds the data file, for a second layer of protection.')));
 }
 
 // ---------------------------------------------------------------------------
@@ -1188,6 +1404,12 @@ async function pageFormSections(view) {
 // ---------------------------------------------------------------------------
 const CUR = (a, b, c, d) => `<span class="g-cursor" style="--x0:${a[0]}%;--y0:${a[1]}%;--x1:${b[0]}%;--y1:${b[1]}%;--x2:${c[0]}%;--y2:${c[1]}%;--x3:${d[0]}%;--y3:${d[1]}%"></span>`;
 const SCENES = {
+  choose: () => `<div class="g-win"><div class="g-h">New working paper: choose the type</div>
+    <div class="g-cards"><div class="g-card"><b>SC</b><span>Standard Compliance Audit</span></div><div class="g-card p1"><b>FC</b><span>Financial and Compliance Audit</span></div><div class="g-card dash"><b>+</b><span>Your own paper type</span></div></div>
+    <div class="g-ok g-in1" style="top:auto;bottom:12px">Starting: Financial and Compliance Audit · Step 1 of 12</div>${CUR([72, 84], [50, 52], [50, 52], [72, 84])}</div>`,
+  progress: () => `<div class="g-win"><div class="g-prail"><div class="g-pr"><i class="g-pc g-tick1">1</i><span>Document control</span></div><div class="g-pr"><i class="g-pc">2</i><span>Purpose</span></div><div class="g-pr"><i class="g-pc">3</i><span>Criteria</span></div><div class="g-pr"><i class="g-pc">4</i><span>Scope</span></div></div>
+    <div class="g-pform"><div class="g-h">Document control</div><div class="g-line"><span>Entity</span><em><b class="t1">Rwanda Mining Ltd</b></em></div><div class="g-line"><span>WP reference</span><em><b class="t2">FA-01</b></em></div><div class="g-line"><span>Audit type</span><em>☑ Financial &nbsp; ☐ Compliance</em></div></div>
+    <div class="g-ok g-in2" style="top:auto;bottom:12px;left:150px">Step 1 complete: it turns green with a tick</div></div>`,
   steps: () => `<div class="g-win"><div class="g-top"><span>Step 1 of 12</span><i class="g-prog"><i class="g-fill"></i></i></div>
     <div class="g-hwrap"><div class="g-h g-gone1">1. Identification and control</div><div class="g-h g-in1">2. Audit objective, scope and approach</div></div>
     <div class="g-body g-gone1"><div class="g-line"><span>Entity / auditee</span><em><b class="t1">Rwanda Mining Ltd</b></em></div><div class="g-line"><span>WP reference</span><em><b class="t2">CA-PROC-01</b></em></div></div>
@@ -1220,20 +1442,36 @@ const SCENES = {
   admin: () => `<div class="g-win"><div class="g-h">People</div><div class="g-line"><span>Full name</span><em><b class="t1">Jean Habimana</b></em></div>
     <span class="g-btn pri p1" style="margin-top:8px;display:inline-block">Add person</span>
     <div class="g-cred g-in1"><b>Jean Habimana has been added</b><br>Username <b>jean</b> · Password <b>••••••••••</b> <u>Copy login details</u></div>
-    <div class="g-cred2 g-in2">Form sections: add a new standard step for everyone</div>${CUR([60, 30], [22, 62], [22, 62], [60, 30])}</div>`,
+    <div class="g-cred2 g-in2">They can sign in straight away. No password change is forced.</div>${CUR([60, 30], [22, 62], [22, 62], [60, 30])}</div>`,
+  builder: () => `<div class="g-win"><div class="g-top"><b>Edit: Standard Compliance Audit</b><span class="g-btn pri p2">Save changes</span></div>
+    <div class="g-sec"><i>3</i><em><b class="t1">Rules and obligations</b></em><span class="g-mb">↑ ↓</span><span class="g-mb">Edit</span><span class="g-mb p1">Remove</span></div>
+    <div class="g-sec g-gone1"><i>5</i><em>Population and sample</em><span class="g-mb">↑ ↓</span><span class="g-mb">Edit</span><span class="g-mb">Remove</span></div>
+    <div class="g-sec"><i>6</i><em>Test program and results</em><span class="g-mb">↑ ↓</span><span class="g-mb">Edit</span><span class="g-mb">Remove</span></div>
+    <div class="g-ok g-in2" style="top:auto;bottom:12px">Saved. New papers use your wording. Old papers keep theirs.</div>${CUR([40, 26], [86, 46], [84, 14], [50, 60])}</div>`,
+  backup: () => `<div class="g-win"><div class="g-h">Backup and restore</div>
+    <div class="g-boxrow"><span class="g-btn pri p1">⬇ Download backup (zip)</span><span class="g-doc g-in1">darc_backup_2026-12-15.zip</span></div>
+    <div class="g-drop">Restore: choose that same zip file</div>
+    <div class="g-foot"><span class="g-btn dangerb p2">Restore this backup</span></div>
+    <div class="g-ok g-in2" style="top:auto;bottom:52px">✓ Restored: 142 papers, 8 people, 2 paper types</div>${CUR([40, 60], [30, 28], [80, 86], [50, 60])}</div>`,
 };
 
 function guideSlides() {
   const s = [
-    { t: 'Fill it in, one step at a time', d: 'Each step is one section of the paper. Fill it in, then press Next. Your answers are kept on your device as you go, so you can leave and come back.', scene: 'steps' },
-    { t: 'Add or remove rows when you need to', d: 'Tables start with a few rows. Press + Add row for more, or the × at the end of a row to remove it.', scene: 'rows' },
-    { t: 'Need more pages? Add your own', d: 'On the last step, “Additional pages”, press + Add a page. Give it a title, notes and, if you like, a table. Add as many pages as the audit needs.', scene: 'pages' },
-    { t: 'Submit', d: 'On the last step press Submit working paper. It is saved with its date and time, and the form is blank for your next paper.', scene: 'submit' },
-    { t: 'Find earlier papers', d: 'Open Submissions to search for a paper and read it. Nothing is ever overwritten, and you can submit as many papers as you want.', scene: 'list' },
-    { t: 'Edit, and say why', d: 'Open a paper and press Edit. Change what you need, give a reason, and save. The old version stays, and History and changes lists what changed.', scene: 'edit' },
-    { t: 'Sign and download', d: 'Reviewers press Sign, draw or type a signature, and confirm with their password. Download Word gives you a copy of the paper.', scene: 'sign' },
+    { t: 'Choose your form', d: 'Pick the paper you need. All your forms are in this one app.', scene: 'choose', who: 'Everyone' },
+    { t: 'Follow the green ticks', d: 'The list on the left shows your steps. A step gets a green tick when it is filled in.', scene: 'progress', who: 'Everyone' },
+    { t: 'Fill in one step at a time', d: 'Press Next to move on. Your answers are saved on this device as you type.', scene: 'steps', who: 'Everyone' },
+    { t: 'Add or remove rows', d: 'Press “+ Add row” for another line. Press × to remove one.', scene: 'rows', who: 'Everyone' },
+    { t: 'Need more room? Add a page', d: 'On the last step press “+ Add a page”. Add as many as you like.', scene: 'pages', who: 'Everyone' },
+    { t: 'Submit', d: 'Press “Submit working paper”. It is saved with today’s date and time. The form is then empty again.', scene: 'submit', who: 'Everyone' },
+    { t: 'Find a paper later', d: 'Open Submissions, search, and click a paper to read it.', scene: 'list', who: 'Everyone' },
+    { t: 'Change it? Say why', d: 'Open the paper, press Edit, change it and give a reason. The old version is always kept.', scene: 'edit', who: 'Everyone' },
+    { t: 'Sign and download', d: 'Reviewers press Sign. Anyone can download a Word copy.', scene: 'sign', who: 'Everyone' },
   ];
-  if (ME && ME.role === 'admin') s.push({ t: 'Add people and new sections', d: 'Administrators use People to add colleagues, and Form sections to add new standard steps that everyone sees in new papers.', scene: 'admin' });
+  if (ME && ME.role === 'admin') {
+    s.push({ t: 'Add people', d: 'Open People, type a name, press Add person. Send them the login details.', scene: 'admin', who: 'Administrators' });
+    s.push({ t: 'Change the forms', d: 'Open Paper types, then Edit. Reword, remove, move or add sections, then press Save changes.', scene: 'builder', who: 'Administrators' });
+    s.push({ t: 'Back up and restore', d: 'Open Backup and download the zip. Keep it safe. To restore, choose that zip again.', scene: 'backup', who: 'Administrators' });
+  }
   return s;
 }
 
@@ -1244,6 +1482,7 @@ function openGuide(startAt = 0) {
   const stage = h('div', { class: 'g-stage' });
   const title = h('h4'); const desc = h('p');
   const count = h('span', { class: 'muted' });
+  const who = h('span', { class: 'g-who' });
   const dots = h('div', { class: 'g-dots' });
   const playBtn = h('button', { class: 'btn ghost sm', type: 'button', onclick: () => { playing = !playing; sync(); } });
   const back = h('button', { class: 'btn', type: 'button', onclick: () => go(i - 1) }, 'Back');
@@ -1253,17 +1492,28 @@ function openGuide(startAt = 0) {
     stage.replaceChildren(tpl.content);
     title.textContent = slides[i].t; desc.textContent = slides[i].d;
     count.textContent = `${i + 1} of ${slides.length}`;
+    who.textContent = slides[i].who === 'Administrators' ? 'For administrators' : '';
     dots.replaceChildren(...slides.map((_, k) => h('button', { class: 'g-dot' + (k === i ? ' on' : ''), type: 'button', 'aria-label': 'Go to step ' + (k + 1), onclick: () => go(k) })));
     back.disabled = i === 0; next.textContent = i === slides.length - 1 ? 'Got it' : 'Next';
   }
   function sync() { playBtn.textContent = playing ? 'Pause' : 'Play'; clearInterval(timer); if (playing) timer = setInterval(() => { if (i < slides.length - 1) go(i + 1); else { playing = false; sync(); } }, 8500); }
   function go(k) { i = Math.max(0, Math.min(slides.length - 1, k)); show(); if (playing) sync(); }
+  const capBox = h('div', { class: 'guide-cap' }, who, title, desc);
+  const navBox = h('div', { class: 'guide-nav' }, h('div', { class: 'g-left' }, count, playBtn), dots, h('div', { class: 'g-right' }, back, next));
+  const listView = h('ol', { class: 'g-list', hidden: true }, slides.map((sl) => h('li', null, h('b', null, sl.t), sl.who === 'Administrators' ? h('span', { class: 'g-who' }, 'administrators') : null, h('span', null, sl.d))));
+  const listBtn = h('button', { class: 'btn ghost sm', type: 'button', onclick: () => {
+    const on = listView.hidden; listView.hidden = !on;
+    [stage, capBox, navBox].forEach((el) => { el.hidden = on; });
+    listBtn.textContent = on ? 'Watch the animation' : 'Read as a list';
+    if (on) { playing = false; sync(); }
+  } }, 'Read as a list');
   const key = (e) => { if (e.key === 'ArrowRight') go(i + 1); if (e.key === 'ArrowLeft') go(i - 1); };
   document.addEventListener('keydown', key);
   const m = overlay([
-    h('div', { class: 'guide-h' }, h('h3', null, 'How it works'), h('button', { class: 'icon-btn', 'aria-label': 'Close', onclick: () => m.close() }, '×')),
-    stage, h('div', { class: 'guide-cap' }, title, desc),
-    h('div', { class: 'guide-nav' }, h('div', { class: 'g-left' }, count, playBtn), dots, h('div', { class: 'g-right' }, back, next))],
+    h('div', { class: 'guide-h' }, h('h3', null, 'How it works'), h('div', { class: 'guide-tools' }, listBtn, h('button', { class: 'icon-btn', 'aria-label': 'Close', onclick: () => m.close() }, '×'))),
+    listView,
+    stage, capBox,
+    navBox],
   { onClose: () => { clearInterval(timer); document.removeEventListener('keydown', key); try { localStorage.setItem('darc.guide.' + ME.id, '1'); } catch (_) { /* ignore */ } } });
   m.box.classList.add('guide');
   show(); sync();
@@ -1285,17 +1535,20 @@ async function route() {
   const hash = location.hash || '#/new';
   let m;
   const top = $('#topslot');
-  const active = /^#\/people/.test(hash) ? 'people' : /^#\/sections/.test(hash) ? 'sections' : /^#\/submissions|^#\/paper/.test(hash) ? 'subs' : 'new';
+  const active = /^#\/people/.test(hash) ? 'people' : /^#\/backup/.test(hash) ? 'backup' : /^#\/(templates|sections)/.test(hash) ? 'templates' : /^#\/submissions|^#\/paper/.test(hash) ? 'subs' : 'new';
   const setTop = () => top.replaceChildren(topbar(active));
   window.scrollTo(0, 0);
   setTop();
   if (hash.startsWith('#/people')) { await pagePeople(view); }
-  else if (hash.startsWith('#/sections')) { await pageFormSections(view); }
+  else if (hash.startsWith('#/backup')) { await pageBackup(view); }
+  else if ((m = /^#\/templates\/([A-Za-z0-9_-]+)\/edit/.exec(hash))) { if (window.DARC.pageTemplateEdit) await window.DARC.pageTemplateEdit(view, m[1]); }
+  else if (/^#\/(templates|sections)/.test(hash)) { await pageTemplates(view); }
   else if (hash.startsWith('#/submissions')) { await pageSubmissions(view); }
   else if ((m = /^#\/paper\/(\d+)(?:\/(edit|audit|rev\/(\d+)))?$/.exec(hash))) {
     const sub = m[2] && m[2].startsWith('rev') ? null : m[2];
     await pagePaper(view, +m[1], sub, m[3]);
-  } else { await pageNew(view); }
+  } else if ((m = /^#\/new\/([A-Za-z0-9_-]+)/.exec(hash))) { await pageNew(view, m[1]); }
+  else { await pageChoose(view); }
   setTop();
 }
 
@@ -1304,16 +1557,20 @@ async function renderApp() {
   document.body.classList.remove('authed');
   if (!ME) { app.replaceChildren(loginScreen()); return; }
   if (ME.must_change) { app.replaceChildren(forcedPasswordScreen()); return; }
-  try { await loadSchema(); } catch (e) { if (e.status === 401) return; }
+  try { await loadTemplates(); } catch (e) { if (e.status === 401) return; }
   document.body.classList.add('authed');
   app.replaceChildren(h('div', { id: 'topslot' }), h('div', { id: 'view' }));
   await route();
   maybeShowGuide();
 }
 
+window.DARC = { h, $, $$, api, toast, confirmDialog, uid, fmtStamp, setGuard: (f) => { GUARD = f; }, me: () => ME, rebuild: () => route() };
+
 let rz;
 window.addEventListener('resize', () => { clearTimeout(rz); rz = setTimeout(() => { if (window.__onresize) window.__onresize(); }, 150); });
 window.addEventListener('beforeprint', () => { if (window.__onresize) window.__onresize(); });
+window.addEventListener('offline', () => toast('You are offline. Keep going: your answers are saved on this device.', 'bad'));
+window.addEventListener('online', () => toast('Back online.', 'ok'));
 window.addEventListener('hashchange', () => { if (ME && !ME.must_change) route(); });
 
 (async function boot() {
